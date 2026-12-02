@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 from uuid import UUID
-
+from typing import Optional
 
 # Доменні сутності (Entities)
 
@@ -46,7 +46,7 @@ class CreateTrackDTO:
 
 @dataclass
 class TrackMetadataDTO:
-    ## DTO тільки метаінформації про трек
+    """DTO метаінформації про трек (для MetadataService/Repo)"""
     id: UUID
     title: str
     artist_name: str
@@ -55,6 +55,8 @@ class TrackMetadataDTO:
     release_year: int
     duration_sec: int
     source_link: str
+    artist_id: Optional[UUID] = None
+    album_id: Optional[UUID] = None
 
 
 @dataclass
@@ -78,3 +80,4 @@ class TrackFullViewDTO:
     release_year: int
     duration_sec: int
     source_link: str
+
