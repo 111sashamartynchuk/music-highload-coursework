@@ -1,2 +1,5 @@
 psycopg2-binary==2.9.9
 pymongo==4.8.0
+fastapi==0.115.0
+uvicorn==0.30.6
+pytest==8.3.3

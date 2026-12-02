@@ -2,6 +2,7 @@ import os
 from typing import List, Optional
 from uuid import UUID
 from pymongo import MongoClient, ASCENDING
+import hashlib
 
 from src.application.handlers import (
     ITrackMetadataRepository,
@@ -143,3 +144,73 @@ class TrackLyricsRepository(ITrackLyricsRepository):
 
     def delete(self, track_id: UUID) -> bool:
         pass
+
+import hashlib
+
+
+class ShardedTrackMetadataRepository:
+    """
+    Шардований адаптер поверх MongoDB для порівняння запису на 1 шарду та на 3+ шардів.
+    Кожен шардується у власну колекцію/базу (або окремий вузол/кластер).
+    """
+
+    def __init__(
+        self,
+        num_shards: int = 3,
+        mongo_uri: Optional[str] = None,
+        db_name: str = "music_catalog_sharded",
+    ):
+        if num_shards < 1:
+            raise ValueError("num_shards має бути >= 1")
+        self.num_shards = num_shards
+        uri = mongo_uri or os.getenv("MONGO_URI", "mongodb://localhost:27017/")
+        self.client = MongoClient(uri)
+        self.db = self.client[db_name]
+
+        # Створюємо окрему колекцію-шард для кожного шарду (shard_0, shard_1, ...)
+        self.shards = [self.db[f"track_cards_shard_{i}"] for i in range(num_shards)]
+        for col in self.shards:
+            col.create_index([("artist.id", ASCENDING)])
+            col.create_index([("artist.name", ASCENDING)])
+
+    def get_shard_index(self, artist_id: Optional[UUID], artist_name: str) -> int:
+        """Визначає номер шарду за ключем шардінгу (artist_id або ім'я артиста)."""
+        if self.num_shards == 1:
+            return 0
+        key_str = str(artist_id) if artist_id else artist_name
+        digest = hashlib.md5(key_str.encode("utf-8")).hexdigest()
+        return int(digest, 16) % self.num_shards
+
+    def insert_one_sharded(self, dto: TrackMetadataDTO) -> int:
+        shard_idx = self.get_shard_index(dto.artist_id, dto.artist_name)
+        doc = TrackMetadataRepository._to_document(dto)
+        self.shards[shard_idx].insert_one(doc)
+        return shard_idx
+
+    def bulk_insert_sharded(self, dtos: List[TrackMetadataDTO], batch_size: int = 1000) -> dict:
+        """
+        Розподіляє DTO по шардах і записує батчами.
+        Повертає кількість записаних документів по кожному шарду.
+        """
+        buckets: List[List[dict]] = [[] for _ in range(self.num_shards)]
+        per_shard_counts = [0] * self.num_shards
+
+        for dto in dtos:
+            idx = self.get_shard_index(dto.artist_id, dto.artist_name)
+            buckets[idx].append(TrackMetadataRepository._to_document(dto))
+
+            if len(buckets[idx]) >= batch_size:
+                res = self.shards[idx].insert_many(buckets[idx], ordered=False)
+                per_shard_counts[idx] += len(res.inserted_ids)
+                buckets[idx].clear()
+
+        for idx, docs in enumerate(buckets):
+            if docs:
+                res = self.shards[idx].insert_many(docs, ordered=False)
+                per_shard_counts[idx] += len(res.inserted_ids)
+
+        return {f"shard_{i}": per_shard_counts[i] for i in range(self.num_shards)}
+
+    def clear_all_shards(self) -> None:
+        for col in self.shards:
+            col.delete_many({})
