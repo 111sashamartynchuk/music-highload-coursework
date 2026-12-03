@@ -1,21 +1,24 @@
-from typing import List, Optional
-from uuid import UUID, uuid4
+import asyncio
+import json
 import time
-from src.infrastructure.cache import RedisSearchCache
+from typing import Optional
+from uuid import UUID, uuid4
 
 from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel
 import uvicorn
 
+from migrate_db import DatabaseMigrator
 from src.application.handlers import TrackMetadataService
 from src.domain.models import TrackMetadataDTO
-from src.infrastructure.repositories import TrackMetadataRepository
+from src.infrastructure.cache import RedisSearchCache
+from src.infrastructure.log_manager import app_logger, log_manager
 from src.infrastructure.repositories import (
     ShardedTrackMetadataRepository,
     TrackMetadataRepository,
 )
-from migrate_db import DatabaseMigrator
+
 app = FastAPI(title="Music Catalog UI — MongoDB Flow")
 
 # Ініціалізуємо ланцюжок: Репозиторій -> Сервіс -> Контролер
@@ -23,9 +26,9 @@ metadata_repo = TrackMetadataRepository()
 metadata_service = TrackMetadataService(metadata_repo=metadata_repo)
 sharded_repo = ShardedTrackMetadataRepository(num_shards=3)
 
-
 search_cache = RedisSearchCache(ttl_seconds=300)
 db_migrator = DatabaseMigrator()
+
 
 class CreateTrackRequest(BaseModel):
     title: str
@@ -48,6 +51,17 @@ class TrackResponseItem(BaseModel):
     source_link: str
 
 
+class MigrationRequest(BaseModel):
+    mode: str = "mongo_to_postgres"
+    target_uri: str = ""
+    target_db: str = "music_catalog_migrated"
+    limit: int = 10000
+
+
+class LogLevelRequest(BaseModel):
+    level: str = "INFO"
+
+
 class TrackController:
     """Контролер: приймає запит із UI, викликає сервіс і повертає DTO назад."""
 
@@ -68,14 +82,19 @@ class TrackController:
         )
 
     def search_tracks(
-            self,
-            artist: Optional[str] = None,
-            title: Optional[str] = None,
-            genre: Optional[str] = None,
-            limit: int = 20,
+        self,
+        artist: Optional[str] = None,
+        title: Optional[str] = None,
+        genre: Optional[str] = None,
+        limit: int = 20,
     ) -> dict:
         t0 = time.perf_counter()
-        cache_key = search_cache.build_cache_key(artist=artist, title=title, genre=genre, limit=limit)
+        cache_key = search_cache.build_cache_key(
+            artist=artist, title=title, genre=genre, limit=limit
+        )
+        app_logger.debug(
+            f"GET /api/tracks | artist='{artist}', title='{title}', genre='{genre}', key='{cache_key}'"
+        )
 
         cached = search_cache.get(cache_key)
         if cached is not None:
@@ -84,6 +103,15 @@ class TrackController:
             cached["cache_key"] = cache_key
             cached["latency_ms"] = elapsed_ms
             cached["redis_stats"] = search_cache.get_stats()
+
+            items_count = len(cached.get("items", []))
+            app_logger.info(
+                f"Пошук (CACHE HIT): ключ='{cache_key}', знайдено={items_count}, затримка={elapsed_ms} мс"
+            )
+            if items_count == 0:
+                app_logger.warning(
+                    f"Пошук не дав результатів: artist='{artist}', title='{title}', genre='{genre}'"
+                )
             return cached
 
         if artist and artist.strip():
@@ -93,10 +121,14 @@ class TrackController:
             dtos = self.service.search_by_title(title.strip(), limit=limit)
             mode = f"пошук за назвою: '{title.strip()}'"
         elif genre and genre.strip():
-            dtos = self.service.filter_by_genre_and_year(genre.strip(), 1900, 2030, limit=limit)
+            dtos = self.service.filter_by_genre_and_year(
+                genre.strip(), 1900, 2030, limit=limit
+            )
             mode = f"фільтр за жанром: '{genre.strip()}'"
         else:
-            dtos = self.service.filter_by_genre_and_year("Rock", 1975, 2024, limit=limit)
+            dtos = self.service.filter_by_genre_and_year(
+                "Rock", 1975, 2024, limit=limit
+            )
             mode = "за замовчуванням (жанр Rock, перші 25 записів)"
 
         items_payload = [self._dto_to_response(d).model_dump() for d in dtos]
@@ -113,6 +145,14 @@ class TrackController:
         result["cache_key"] = cache_key
         result["latency_ms"] = elapsed_ms
         result["redis_stats"] = search_cache.get_stats()
+
+        app_logger.info(
+            f"Пошук (CACHE MISS -> MongoDB): режим='{mode}', знайдено={len(items_payload)}, затримка={elapsed_ms} мс"
+        )
+        if not items_payload:
+            app_logger.warning(
+                f"Пошук не дав результатів: artist='{artist}', title='{title}', genre='{genre}'"
+            )
         return result
 
     def create_track(self, payload: CreateTrackRequest) -> TrackResponseItem:
@@ -131,8 +171,15 @@ class TrackController:
         created_id: UUID = self.service.save_metadata(dto)
         saved_dto = self.service.get_metadata(created_id)
         if not saved_dto:
-            raise HTTPException(status_code=500, detail="Не вдалося прочитати створений запис із БД")
+            app_logger.error(f"Не вдалося прочитати створений запис із БД: id={created_id}")
+            raise HTTPException(
+                status_code=500, detail="Не вдалося прочитати створений запис із БД"
+            )
         search_cache.invalidate_all_searches()
+        app_logger.info(
+            f"Додано новий трек: '{payload.artist_name.strip()} — {payload.title.strip()}' "
+            f"({payload.genre.strip()}, {payload.release_year}); кеш Redis очищено"
+        )
         return self._dto_to_response(saved_dto)
 
 
@@ -146,12 +193,15 @@ def api_get_tracks(
     genre: Optional[str] = Query(default=None),
     limit: int = Query(default=20, ge=1, le=100),
 ):
-    return track_controller.search_tracks(artist=artist, title=title, genre=genre, limit=limit)
+    return track_controller.search_tracks(
+        artist=artist, title=title, genre=genre, limit=limit
+    )
 
 
 @app.post("/api/tracks", response_model=TrackResponseItem, status_code=201)
 def api_create_track(payload: CreateTrackRequest):
     return track_controller.create_track(payload)
+
 
 @app.get("/api/mapreduce", response_model=dict)
 def api_mapreduce(
@@ -159,35 +209,122 @@ def api_mapreduce(
     min_year: int = Query(default=1975, ge=1900, le=2030),
     max_year: int = Query(default=2024, ge=1900, le=2030),
 ):
-    return sharded_repo.map_reduce_query(query_text=q, min_year=min_year, max_year=max_year)
+    app_logger.debug(f"Старт MapReduce: q='{q}', роки={min_year}-{max_year}")
+    result = sharded_repo.map_reduce_query(
+        query_text=q, min_year=min_year, max_year=max_year
+    )
+    app_logger.info(
+        f"MapReduce завершено по 3 шардах: зібрано {result['total_matched']} треків"
+    )
+    return result
+
 
 @app.post("/api/cache/clear", response_model=dict)
 def api_clear_cache():
     deleted = search_cache.invalidate_all_searches()
+    app_logger.warning(
+        f"Користувач вручну очистив кеш пошуку Redis (видалено ключів: {deleted})"
+    )
     return {"deleted_keys": deleted, "redis_stats": search_cache.get_stats()}
-
-class MigrationRequest(BaseModel):
-    mode: str = "mongo_to_postgres"
-    target_uri: str = ""
-    target_db: str = "music_catalog_migrated"
-    limit: int = 10000
 
 
 @app.post("/api/migrate", response_model=dict)
 def api_migrate(payload: MigrationRequest):
     lim = payload.limit if payload.limit > 0 else None
+    app_logger.info(
+        f"Запуск міграції: mode={payload.mode}, limit={payload.limit}"
+    )
     try:
         if payload.mode == "mongo_to_mongo":
             uri = payload.target_uri.strip() or "mongodb://localhost:27017/"
-            return db_migrator.migrate_mongo_to_mongo(
+            result = db_migrator.migrate_mongo_to_mongo(
                 target_mongo_uri=uri,
                 target_db=payload.target_db.strip() or "music_catalog_migrated",
                 limit=lim,
             )
-        dsn = payload.target_uri.strip() or None
-        return db_migrator.migrate_mongo_to_postgres(pg_dsn=dsn, limit=lim)
+        else:
+            dsn = payload.target_uri.strip() or None
+            result = db_migrator.migrate_mongo_to_postgres(pg_dsn=dsn, limit=lim)
+
+        app_logger.info(
+            f"Міграція завершена ({result['status']}): перенесено "
+            f"{result['verified_target_records']} записів за {result['elapsed_sec']} с"
+        )
+        return result
     except Exception as exc:
+        app_logger.error(f"Помилка міграції ({payload.mode}): {exc}")
         raise HTTPException(status_code=500, detail=f"Помилка міграції: {exc}")
+
+
+@app.get("/api/logs", response_model=dict)
+def api_get_logs(q: str = "", level: str = "ALL", limit: int = 200):
+    items = log_manager.search(query=q, level=level, limit=limit)
+    return {
+        "active_level": log_manager.get_app_level(),
+        "count": len(items),
+        "items": items,
+    }
+
+
+@app.post("/api/logs/level", response_model=dict)
+def api_set_log_level(payload: LogLevelRequest):
+    try:
+        new_level = log_manager.set_app_level(payload.level)
+        app_logger.warning(f"Рівень логування змінено на {new_level}")
+        return {"active_level": new_level}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/logs/clear", response_model=dict)
+def api_clear_logs():
+    log_manager.clear()
+    app_logger.info("Буфер сервісного вікна логів очищено")
+    return {"status": "cleared"}
+
+
+@app.post("/api/logs/test", response_model=dict)
+def api_test_logs():
+    app_logger.debug(
+        "DEBUG: Детальна діагностика — перевірка параметрів пулу з'єднань та ключів кешу"
+    )
+    app_logger.info(
+        "INFO: Штатна операція — сервіси MongoDB, Redis та PostgreSQL активні"
+    )
+    app_logger.warning(
+        "WARNING: Попередження — висока затримка відповіді або порожня вибірка"
+    )
+    app_logger.error(
+        "ERROR: Тестова помилка — імітація збою зовнішнього з'єднання"
+    )
+    return {"status": "ok", "active_level": log_manager.get_app_level()}
+
+
+@app.get("/api/logs/stream")
+async def api_logs_stream():
+    sub = log_manager.subscribe()
+    _, queue = sub
+
+    async def event_generator():
+        try:
+            while True:
+                try:
+                    entry = await asyncio.wait_for(queue.get(), timeout=15.0)
+                    yield f"data: {json.dumps(entry, ensure_ascii=False)}\n\n"
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+        finally:
+            log_manager.unsubscribe(sub)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 HTML_PAGE = """
@@ -195,7 +332,7 @@ HTML_PAGE = """
 <html lang="uk">
 <head>
   <meta charset="UTF-8" />
-  <title>Music Catalog — MongoDB + Redis + Sharded MapReduce + Migration</title>
+  <title>Music Catalog — MongoDB + Redis + Sharded MapReduce + Migration + Logs</title>
   <style>
     body { font-family: Arial, sans-serif; background: #14161f; color: #f1f5f9; margin: 0; padding: 24px; }
     .container { max-width: 980px; margin: 0 auto; }
@@ -215,6 +352,25 @@ HTML_PAGE = """
     th { background: #262d40; color: #e2e8f0; }
     tr:hover { background: #23293b; }
     .badge { background: #1e3a8a; color: #bfdbfe; padding: 2px 8px; border-radius: 999px; font-size: 12px; }
+    .log-console {
+      background: #0b0f19;
+      border: 1px solid #334155;
+      border-radius: 8px;
+      padding: 12px;
+      height: 260px;
+      overflow-y: auto;
+      font-family: "SFMono-Regular", Menlo, Consolas, monospace;
+      font-size: 12.5px;
+      line-height: 1.5;
+      margin-top: 12px;
+    }
+    .log-line { padding: 2px 4px; border-bottom: 1px solid #151c2c; word-break: break-word; }
+    .log-time { color: #64748b; margin-right: 8px; }
+    .log-lvl { font-weight: 700; padding: 1px 6px; border-radius: 4px; margin-right: 8px; font-size: 11px; }
+    .lvl-DEBUG { background: #312e81; color: #c4b5fd; }
+    .lvl-INFO { background: #064e3b; color: #6ee7b7; }
+    .lvl-WARNING { background: #78350f; color: #fcd34d; }
+    .lvl-ERROR { background: #7f1d1d; color: #fca5a5; }
   </style>
 </head>
 <body>
@@ -355,6 +511,40 @@ HTML_PAGE = """
         <button onclick="runMigration()" style="background: #7e22ce;">Запустити міграцію</button>
       </div>
       <div id="migResult" style="margin-top: 12px; font-size: 13px; color: #e9d5ff; white-space: pre-line;"></div>
+    </div>
+
+    <div class="panel" style="margin-top: 24px; border: 1px solid #f59e0b;">
+      <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
+        <h3 style="margin: 0;">Сервісне вікно логів (Real-Time)</h3>
+        <div>
+          <span id="sseStatus" class="badge" style="background: #065f46; color: #a7f3d0;">LIVE (SSE)</span>
+          <span id="logCountText" style="font-size: 12px; color: #94a3b8; margin-left: 8px;"></span>
+        </div>
+      </div>
+
+      <div class="row" style="margin-top: 12px; align-items: center;">
+        <label style="font-size: 13px; color: #cbd5e1;">Рівень сервера:</label>
+        <select id="serverLogLevel" onchange="changeServerLogLevel()">
+          <option value="DEBUG">DEBUG (усі деталі)</option>
+          <option value="INFO" selected>INFO (стандартний)</option>
+          <option value="WARNING">WARNING (попередження + помилки)</option>
+          <option value="ERROR">ERROR (тільки помилки)</option>
+        </select>
+
+        <input id="logSearchInput" type="text" style="min-width: 220px;" placeholder="Пошук по логах (напр. CACHE HIT)" oninput="loadLogs()" />
+        <select id="logFilterLevel" onchange="loadLogs()">
+          <option value="ALL">Фільтр: усі рівні</option>
+          <option value="DEBUG">Тільки DEBUG</option>
+          <option value="INFO">Тільки INFO</option>
+          <option value="WARNING">Тільки WARNING</option>
+          <option value="ERROR">Тільки ERROR</option>
+        </select>
+
+        <button onclick="sendTestLogs()" style="background: #d97706;">Тест (D/I/W/E)</button>
+        <button class="secondary" onclick="clearLogs()">Очистити</button>
+      </div>
+
+      <div id="logConsole" class="log-console"></div>
     </div>
   </div>
 
@@ -525,12 +715,96 @@ HTML_PAGE = """
         `Перенесено та підтверджено записів: ${data.verified_target_records} за ${data.elapsed_sec} с` + extra;
     }
 
+    function renderLogLine(entry) {
+      const div = document.createElement("div");
+      div.className = "log-line";
+      div.innerHTML =
+        `<span class="log-time">[${escapeHtml(entry.timestamp)}]</span>` +
+        `<span class="log-lvl lvl-${escapeHtml(entry.level)}">${escapeHtml(entry.level)}</span>` +
+        `<span>${escapeHtml(entry.message)}</span>`;
+      return div;
+    }
+
+    function matchesCurrentLogFilter(entry) {
+      const q = document.getElementById("logSearchInput").value.trim().toLowerCase();
+      const lvl = document.getElementById("logFilterLevel").value;
+      if (lvl !== "ALL" && entry.level !== lvl) return false;
+      if (q) {
+        const hay = `${entry.timestamp} ${entry.level} ${entry.logger} ${entry.message}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    }
+
+    async function loadLogs() {
+      const q = document.getElementById("logSearchInput").value;
+      const level = document.getElementById("logFilterLevel").value;
+      const params = new URLSearchParams({ q, level, limit: "200" });
+
+      const res = await fetch("/api/logs?" + params.toString());
+      const data = await res.json();
+
+      document.getElementById("serverLogLevel").value = data.active_level;
+      document.getElementById("logCountText").textContent = `Показано записів: ${data.count}`;
+
+      const box = document.getElementById("logConsole");
+      box.innerHTML = "";
+      for (const entry of data.items) {
+        box.appendChild(renderLogLine(entry));
+      }
+      box.scrollTop = box.scrollHeight;
+    }
+
+    async function changeServerLogLevel() {
+      const level = document.getElementById("serverLogLevel").value;
+      await fetch("/api/logs/level", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ level })
+      });
+    }
+
+    async function sendTestLogs() {
+      await fetch("/api/logs/test", { method: "POST" });
+    }
+
+    async function clearLogs() {
+      await fetch("/api/logs/clear", { method: "POST" });
+      await loadLogs();
+    }
+
+    function connectLogStream() {
+      const es = new EventSource("/api/logs/stream");
+      const badge = document.getElementById("sseStatus");
+
+      es.onopen = () => {
+        badge.textContent = "LIVE (SSE)";
+        badge.style.background = "#065f46";
+        badge.style.color = "#a7f3d0";
+      };
+      es.onerror = () => {
+        badge.textContent = "Перепідключення...";
+        badge.style.background = "#92400e";
+        badge.style.color = "#fde68a";
+      };
+      es.onmessage = (event) => {
+        const entry = JSON.parse(event.data);
+        if (!matchesCurrentLogFilter(entry)) return;
+        const box = document.getElementById("logConsole");
+        box.appendChild(renderLogLine(entry));
+        box.scrollTop = box.scrollHeight;
+      };
+    }
+
+    loadLogs();
+    connectLogStream();
     loadTracks();
     runMapReduce();
   </script>
 </body>
 </html>
 """
+
 
 @app.get("/", response_class=HTMLResponse)
 def index():
