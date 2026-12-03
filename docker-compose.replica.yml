@@ -1,0 +1,35 @@
+services:
+  mongo_rs1:
+    image: mongo:7
+    container_name: mongo_rs1
+    command: ["mongod", "--replSet", "rs0", "--bind_ip_all", "--port", "27018"]
+    ports:
+      - "27018:27018"
+    restart: unless-stopped
+    volumes:
+      - mongo_rs1_data:/data/db
+
+  mongo_rs2:
+    image: mongo:7
+    container_name: mongo_rs2
+    command: ["mongod", "--replSet", "rs0", "--bind_ip_all", "--port", "27019"]
+    ports:
+      - "27019:27019"
+    restart: unless-stopped
+    volumes:
+      - mongo_rs2_data:/data/db
+
+  mongo_rs3:
+    image: mongo:7
+    container_name: mongo_rs3
+    command: ["mongod", "--replSet", "rs0", "--bind_ip_all", "--port", "27020"]
+    ports:
+      - "27020:27020"
+    restart: unless-stopped
+    volumes:
+      - mongo_rs3_data:/data/db
+
+volumes:
+  mongo_rs1_data:
+  mongo_rs2_data:
+  mongo_rs3_data:
