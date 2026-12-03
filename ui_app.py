@@ -15,7 +15,7 @@ from src.infrastructure.repositories import (
     ShardedTrackMetadataRepository,
     TrackMetadataRepository,
 )
-
+from migrate_db import DatabaseMigrator
 app = FastAPI(title="Music Catalog UI — MongoDB Flow")
 
 # Ініціалізуємо ланцюжок: Репозиторій -> Сервіс -> Контролер
@@ -25,6 +25,7 @@ sharded_repo = ShardedTrackMetadataRepository(num_shards=3)
 
 
 search_cache = RedisSearchCache(ttl_seconds=300)
+db_migrator = DatabaseMigrator()
 
 class CreateTrackRequest(BaseModel):
     title: str
@@ -165,12 +166,36 @@ def api_clear_cache():
     deleted = search_cache.invalidate_all_searches()
     return {"deleted_keys": deleted, "redis_stats": search_cache.get_stats()}
 
+class MigrationRequest(BaseModel):
+    mode: str = "mongo_to_postgres"
+    target_uri: str = ""
+    target_db: str = "music_catalog_migrated"
+    limit: int = 10000
+
+
+@app.post("/api/migrate", response_model=dict)
+def api_migrate(payload: MigrationRequest):
+    lim = payload.limit if payload.limit > 0 else None
+    try:
+        if payload.mode == "mongo_to_mongo":
+            uri = payload.target_uri.strip() or "mongodb://localhost:27017/"
+            return db_migrator.migrate_mongo_to_mongo(
+                target_mongo_uri=uri,
+                target_db=payload.target_db.strip() or "music_catalog_migrated",
+                limit=lim,
+            )
+        dsn = payload.target_uri.strip() or None
+        return db_migrator.migrate_mongo_to_postgres(pg_dsn=dsn, limit=lim)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Помилка міграції: {exc}")
+
+
 HTML_PAGE = """
 <!DOCTYPE html>
 <html lang="uk">
 <head>
   <meta charset="UTF-8" />
-  <title>Music Catalog — MongoDB + Redis + Sharded MapReduce</title>
+  <title>Music Catalog — MongoDB + Redis + Sharded MapReduce + Migration</title>
   <style>
     body { font-family: Arial, sans-serif; background: #14161f; color: #f1f5f9; margin: 0; padding: 24px; }
     .container { max-width: 980px; margin: 0 auto; }
@@ -314,6 +339,23 @@ HTML_PAGE = """
         <tbody id="mrSamplesBody"></tbody>
       </table>
     </div>
+
+    <div class="panel" style="margin-top: 24px; border: 1px solid #a855f7;">
+      <h3>Міграція даних на іншу БД або сервер</h3>
+      <p style="font-size: 13px; color: #94a3b8; margin-top: 0;">
+        Перенесення даних із <code>MongoDB (track_cards)</code> у нормалізовану реляційну БД <code>PostgreSQL (artists, albums, tracks)</code> або на інший сервер/БД <code>MongoDB</code>.
+      </p>
+      <div class="row">
+        <select id="migMode">
+          <option value="mongo_to_postgres">MongoDB (NoSQL) &rarr; PostgreSQL (SQL 3NF)</option>
+          <option value="mongo_to_mongo">MongoDB &rarr; Інша БД / сервер MongoDB</option>
+        </select>
+        <input id="migTargetUri" type="text" style="min-width: 310px;" placeholder="URI цільової БД (порожньо = за замовчуванням)" />
+        <input id="migLimit" type="number" value="10000" min="0" max="60000" style="width: 110px;" title="0 = усі 57 650 записів" />
+        <button onclick="runMigration()" style="background: #7e22ce;">Запустити міграцію</button>
+      </div>
+      <div id="migResult" style="margin-top: 12px; font-size: 13px; color: #e9d5ff; white-space: pre-line;"></div>
+    </div>
   </div>
 
   <script>
@@ -454,6 +496,33 @@ HTML_PAGE = """
         `;
         samplesBody.appendChild(tr);
       }
+    }
+
+    async function runMigration() {
+      const mode = document.getElementById("migMode").value;
+      const target_uri = document.getElementById("migTargetUri").value;
+      const limit = parseInt(document.getElementById("migLimit").value || "10000", 10);
+
+      document.getElementById("migResult").textContent = "Виконується міграція та перевірка цілісності записів...";
+      const res = await fetch("/api/migrate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode, target_uri, limit })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        document.getElementById("migResult").textContent = "Помилка: " + (data.detail || "невідома помилка");
+        return;
+      }
+      let extra = "";
+      if (data.migrated_artists !== undefined) {
+        extra = `\nРозкладено по таблицях: artists=${data.migrated_artists}, albums=${data.migrated_albums}, tracks=${data.migrated_records}`;
+      }
+      document.getElementById("migResult").textContent =
+        `Статус: ${data.status} | Режим: ${data.mode}\n` +
+        `Джерело: ${data.source}\n` +
+        `Призначення: ${data.target}\n` +
+        `Перенесено та підтверджено записів: ${data.verified_target_records} за ${data.elapsed_sec} с` + extra;
     }
 
     loadTracks();
