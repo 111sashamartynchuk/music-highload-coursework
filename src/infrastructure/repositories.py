@@ -3,6 +3,7 @@ from typing import List, Optional
 from uuid import UUID
 from pymongo import MongoClient, ASCENDING
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
 
 from src.application.handlers import (
     ITrackMetadataRepository,
@@ -214,3 +215,142 @@ class ShardedTrackMetadataRepository:
     def clear_all_shards(self) -> None:
         for col in self.shards:
             col.delete_many({})
+
+    def ensure_seeded_from_main(self, limit: int = 20000) -> int:
+        """Якщо шарди порожні, наповнює їх із основної колекції track_cards."""
+        total = sum(col.count_documents({}) for col in self.shards)
+        if total > 0:
+            return total
+
+        main_col = self.client["music_catalog"]["track_cards"]
+        cursor = main_col.find({}).limit(limit)
+        buckets: List[List[dict]] = [[] for _ in range(self.num_shards)]
+        inserted = 0
+
+        for doc in cursor:
+            artist_obj = doc.get("artist", {})
+            artist_id_str = artist_obj.get("id")
+            artist_name = artist_obj.get("name", "Unknown")
+            artist_uuid = UUID(artist_id_str) if artist_id_str else None
+            idx = self.get_shard_index(artist_uuid, artist_name)
+            buckets[idx].append(doc)
+            if len(buckets[idx]) >= 1000:
+                self.shards[idx].insert_many(buckets[idx], ordered=False)
+                inserted += len(buckets[idx])
+                buckets[idx].clear()
+
+        for idx, docs in enumerate(buckets):
+            if docs:
+                self.shards[idx].insert_many(docs, ordered=False)
+                inserted += len(docs)
+        return inserted
+
+    def map_reduce_query(self, query_text: str = "", min_year: int = 1975, max_year: int = 2024) -> dict:
+        """
+        Виконує один розподілений запит по всіх шардах за патерном MapReduce (Scatter-Gather):
+        - MAP: паралельний пошук і локальна агрегація на кожному шарді
+        - REDUCE: об'єднання часткових результатів з усіх шардів у єдиний звіт
+        """
+        self.ensure_seeded_from_main(limit=20000)
+        q = query_text.strip()
+
+        def map_worker(shard_idx: int) -> dict:
+            col = self.shards[shard_idx]
+            mongo_filter: dict = {
+                "album.release_year": {"$gte": min_year, "$lte": max_year}
+            }
+            if q:
+                mongo_filter["$or"] = [
+                    {"title": {"$regex": q, "$options": "i"}},
+                    {"artist.name": {"$regex": q, "$options": "i"}},
+                ]
+
+            # 1. Локальна агрегація на шарді (Map-фаза)
+            pipeline = [
+                {"$match": mongo_filter},
+                {
+                    "$group": {
+                        "_id": "$artist.genre",
+                        "count": {"$sum": 1},
+                        "total_duration": {"$sum": "$duration_sec"},
+                    }
+                },
+            ]
+            genre_stats = list(col.aggregate(pipeline))
+
+            # 2. Вибірка прикладів знайдених документів із цього шарду
+            sample_docs = list(col.find(mongo_filter).limit(5))
+            samples = [
+                {
+                    "shard": f"shard_{shard_idx}",
+                    "title": d.get("title", ""),
+                    "artist_name": d.get("artist", {}).get("name", ""),
+                    "genre": d.get("artist", {}).get("genre", ""),
+                    "release_year": d.get("album", {}).get("release_year", 0),
+                    "duration_sec": d.get("duration_sec", 0),
+                }
+                for d in sample_docs
+            ]
+
+            return {
+                "shard": f"shard_{shard_idx}",
+                "genre_stats": genre_stats,
+                "samples": samples,
+            }
+
+        # Паралельний запуск MAP-задач по всіх шардах
+        with ThreadPoolExecutor(max_workers=self.num_shards) as pool:
+            map_outputs = list(pool.map(map_worker, range(self.num_shards)))
+
+        # REDUCE-фаза: згортка проміжних пар (genre -> {count, duration, shards})
+        reduced_genres: dict = {}
+        shard_breakdown: List[dict] = []
+        merged_samples: List[dict] = []
+
+        for part in map_outputs:
+            shard_name = part["shard"]
+            shard_matched = 0
+            for item in part["genre_stats"]:
+                genre = item["_id"] or "Unknown"
+                cnt = item["count"]
+                dur = item["total_duration"]
+                shard_matched += cnt
+
+                if genre not in reduced_genres:
+                    reduced_genres[genre] = {
+                        "genre": genre,
+                        "total_tracks": 0,
+                        "total_duration_sec": 0,
+                        "shards_involved": set(),
+                    }
+                reduced_genres[genre]["total_tracks"] += cnt
+                reduced_genres[genre]["total_duration_sec"] += dur
+                reduced_genres[genre]["shards_involved"].add(shard_name)
+
+            shard_breakdown.append({"shard": shard_name, "matched_docs": shard_matched})
+            merged_samples.extend(part["samples"])
+
+        final_genres = []
+        for g_data in reduced_genres.values():
+            total_t = g_data["total_tracks"]
+            avg_dur = round(g_data["total_duration_sec"] / total_t, 1) if total_t > 0 else 0.0
+            final_genres.append(
+                {
+                    "genre": g_data["genre"],
+                    "total_tracks": total_t,
+                    "avg_duration_sec": avg_dur,
+                    "shards": sorted(list(g_data["shards_involved"])),
+                }
+            )
+
+        final_genres.sort(key=lambda x: x["total_tracks"], reverse=True)
+
+        return {
+            "query": q if q else "* (усі треки)",
+            "year_range": f"{min_year}–{max_year}",
+            "num_shards": self.num_shards,
+            "total_matched": sum(s["matched_docs"] for s in shard_breakdown),
+            "shard_breakdown": shard_breakdown,
+            "reduced_by_genre": final_genres,
+            "sample_tracks": merged_samples[:15],
+        }

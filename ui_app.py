@@ -1,5 +1,7 @@
 from typing import List, Optional
 from uuid import UUID, uuid4
+import time
+from src.infrastructure.cache import RedisSearchCache
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse
@@ -9,13 +11,20 @@ import uvicorn
 from src.application.handlers import TrackMetadataService
 from src.domain.models import TrackMetadataDTO
 from src.infrastructure.repositories import TrackMetadataRepository
+from src.infrastructure.repositories import (
+    ShardedTrackMetadataRepository,
+    TrackMetadataRepository,
+)
 
 app = FastAPI(title="Music Catalog UI — MongoDB Flow")
 
 # Ініціалізуємо ланцюжок: Репозиторій -> Сервіс -> Контролер
 metadata_repo = TrackMetadataRepository()
 metadata_service = TrackMetadataService(metadata_repo=metadata_repo)
+sharded_repo = ShardedTrackMetadataRepository(num_shards=3)
 
+
+search_cache = RedisSearchCache(ttl_seconds=300)
 
 class CreateTrackRequest(BaseModel):
     title: str
@@ -58,12 +67,24 @@ class TrackController:
         )
 
     def search_tracks(
-        self,
-        artist: Optional[str] = None,
-        title: Optional[str] = None,
-        genre: Optional[str] = None,
-        limit: int = 20,
+            self,
+            artist: Optional[str] = None,
+            title: Optional[str] = None,
+            genre: Optional[str] = None,
+            limit: int = 20,
     ) -> dict:
+        t0 = time.perf_counter()
+        cache_key = search_cache.build_cache_key(artist=artist, title=title, genre=genre, limit=limit)
+
+        cached = search_cache.get(cache_key)
+        if cached is not None:
+            elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
+            cached["cache_status"] = "CACHE HIT (Redis)"
+            cached["cache_key"] = cache_key
+            cached["latency_ms"] = elapsed_ms
+            cached["redis_stats"] = search_cache.get_stats()
+            return cached
+
         if artist and artist.strip():
             dtos = self.service.search_by_artist(artist.strip(), limit=limit)
             mode = f"пошук за виконавцем: '{artist.strip()}'"
@@ -75,14 +96,23 @@ class TrackController:
             mode = f"фільтр за жанром: '{genre.strip()}'"
         else:
             dtos = self.service.filter_by_genre_and_year("Rock", 1975, 2024, limit=limit)
-            mode = "за замовчуванням (жанр Rock, перші 20 записів)"
+            mode = "за замовчуванням (жанр Rock, перші 25 записів)"
 
-        return {
+        items_payload = [self._dto_to_response(d).model_dump() for d in dtos]
+        result = {
             "total_in_db": self.service.get_total_count(),
             "query_mode": mode,
-            "count": len(dtos),
-            "items": [self._dto_to_response(d) for d in dtos],
+            "count": len(items_payload),
+            "items": items_payload,
         }
+        search_cache.set(cache_key, result)
+
+        elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
+        result["cache_status"] = "CACHE MISS (MongoDB -> Redis)"
+        result["cache_key"] = cache_key
+        result["latency_ms"] = elapsed_ms
+        result["redis_stats"] = search_cache.get_stats()
+        return result
 
     def create_track(self, payload: CreateTrackRequest) -> TrackResponseItem:
         dto = TrackMetadataDTO(
@@ -101,6 +131,7 @@ class TrackController:
         saved_dto = self.service.get_metadata(created_id)
         if not saved_dto:
             raise HTTPException(status_code=500, detail="Не вдалося прочитати створений запис із БД")
+        search_cache.invalidate_all_searches()
         return self._dto_to_response(saved_dto)
 
 
@@ -121,18 +152,30 @@ def api_get_tracks(
 def api_create_track(payload: CreateTrackRequest):
     return track_controller.create_track(payload)
 
+@app.get("/api/mapreduce", response_model=dict)
+def api_mapreduce(
+    q: str = Query(default=""),
+    min_year: int = Query(default=1975, ge=1900, le=2030),
+    max_year: int = Query(default=2024, ge=1900, le=2030),
+):
+    return sharded_repo.map_reduce_query(query_text=q, min_year=min_year, max_year=max_year)
+
+@app.post("/api/cache/clear", response_model=dict)
+def api_clear_cache():
+    deleted = search_cache.invalidate_all_searches()
+    return {"deleted_keys": deleted, "redis_stats": search_cache.get_stats()}
 
 HTML_PAGE = """
 <!DOCTYPE html>
 <html lang="uk">
 <head>
   <meta charset="UTF-8" />
-  <title>Music Catalog — MongoDB UI</title>
+  <title>Music Catalog — MongoDB + Redis + Sharded MapReduce</title>
   <style>
     body { font-family: Arial, sans-serif; background: #14161f; color: #f1f5f9; margin: 0; padding: 24px; }
     .container { max-width: 980px; margin: 0 auto; }
     h1 { margin-top: 0; color: #93c5fd; }
-    .flow { background: #1e2230; padding: 12px 16px; border-radius: 8px; margin-bottom: 20px; font-size: 14px; color: #cbd5e1; border-left: 4px solid #60a5fa; }
+    .flow { background: #1e2230; padding: 12px 16px; border-radius: 8px; margin-bottom: 18px; font-size: 14px; color: #cbd5e1; border-left: 4px solid #60a5fa; }
     .panel { background: #1e2230; padding: 16px; border-radius: 10px; margin-bottom: 18px; }
     .row { display: flex; gap: 10px; flex-wrap: wrap; }
     input, select, button { padding: 9px 12px; border-radius: 6px; border: 1px solid #334155; font-size: 14px; }
@@ -151,9 +194,22 @@ HTML_PAGE = """
 </head>
 <body>
   <div class="container">
-    <h1>Music Catalog — Перегляд та пошук треків (MongoDB)</h1>
+    <h1>Music Catalog — Перегляд та пошук треків (MongoDB + Redis)</h1>
     <div class="flow">
-      <strong>Повний флоу:</strong> UI (Браузер) &rarr; <code>TrackController</code> &rarr; <code>TrackMetadataService</code> &rarr; <code>TrackMetadataRepository</code> &rarr; <code>MongoDB (track_cards)</code> &rarr; назад на UI
+      <strong>Повний флоу:</strong> UI (Браузер) &rarr; <code>TrackController</code> &rarr; <code>TrackMetadataService</code> &rarr; <strong><code>Redis Cache</code> (HIT)</strong> або <code>TrackMetadataRepository &rarr; MongoDB (track_cards)</code> &rarr; назад на UI
+    </div>
+
+    <div class="panel" style="border: 1px solid #10b981; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
+      <div>
+        <strong>Шар кешування Redis:</strong>
+        <span id="cacheBadge" class="badge" style="background: #065f46; color: #a7f3d0;">Очікування...</span>
+        <span id="cacheLatency" style="margin-left: 8px; color: #34d399; font-weight: bold;"></span>
+        <div id="cacheKeyText" style="font-size: 12px; color: #94a3b8; margin-top: 4px;"></div>
+      </div>
+      <div style="text-align: right;">
+        <div id="redisStatsText" style="font-size: 13px; color: #cbd5e1; margin-bottom: 6px;"></div>
+        <button class="secondary" onclick="clearRedisCache()">Очистити кеш Redis</button>
+      </div>
     </div>
 
     <div class="panel">
@@ -217,6 +273,47 @@ HTML_PAGE = """
       </thead>
       <tbody id="tracksBody"></tbody>
     </table>
+
+    <div class="panel" style="margin-top: 24px; border: 1px solid #3b82f6;">
+      <h3>MapReduce збір та агрегація даних із 3 шардів (Scatter-Gather)</h3>
+      <p style="font-size: 13px; color: #94a3b8; margin-top: 0;">
+        Паралельний <strong>Map</strong> на <code>shard_0</code>, <code>shard_1</code>, <code>shard_2</code> &rarr; <strong>Reduce</strong> згортка за жанрами та об'єднання знайдених треків.
+      </p>
+      <div class="row">
+        <input id="mrQuery" type="text" placeholder="Ключове слово (напр. Love або порожньо)" />
+        <input id="mrMinYear" type="number" value="1990" min="1900" max="2030" style="width: 95px;" />
+        <input id="mrMaxYear" type="number" value="2024" min="1900" max="2030" style="width: 95px;" />
+        <button onclick="runMapReduce()">Запустити MapReduce по шардах</button>
+      </div>
+
+      <div id="mrSummary" style="margin-top: 12px; font-size: 14px; color: #93c5fd;"></div>
+
+      <table style="margin-top: 12px;">
+        <thead>
+          <tr>
+            <th>Жанр (Reduce Key)</th>
+            <th>Знайдено треків (Sum)</th>
+            <th>Середня тривалість</th>
+            <th>Опитані шарди (Map Nodes)</th>
+          </tr>
+        </thead>
+        <tbody id="mrGenreBody"></tbody>
+      </table>
+
+      <h4 style="margin-bottom: 8px; color: #cbd5e1;">Зібрані приклади треків із різних шардів:</h4>
+      <table>
+        <thead>
+          <tr>
+            <th>Джерело (Шард)</th>
+            <th>Виконавець</th>
+            <th>Назва треку</th>
+            <th>Жанр</th>
+            <th>Рік</th>
+          </tr>
+        </thead>
+        <tbody id="mrSamplesBody"></tbody>
+      </table>
+    </div>
   </div>
 
   <script>
@@ -229,9 +326,20 @@ HTML_PAGE = """
       if (title) params.set("title", title);
       if (genre) params.set("genre", genre);
 
-      document.getElementById("statusText").textContent = "Виконується запит до БД...";
+      document.getElementById("statusText").textContent = "Виконується запит...";
       const res = await fetch("/api/tracks?" + params.toString());
       const data = await res.json();
+
+      const badge = document.getElementById("cacheBadge");
+      badge.textContent = data.cache_status || "N/A";
+      badge.style.background = (data.cache_status || "").includes("HIT") ? "#065f46" : "#92400e";
+      badge.style.color = (data.cache_status || "").includes("HIT") ? "#a7f3d0" : "#fde68a";
+      document.getElementById("cacheLatency").textContent = `Час відповіді: ${data.latency_ms} мс`;
+      document.getElementById("cacheKeyText").textContent = `Нормалізований ключ кешу: ${data.cache_key}`;
+      if (data.redis_stats && data.redis_stats.connected) {
+        document.getElementById("redisStatsText").textContent =
+          `Ключів у кеші: ${data.redis_stats.cached_queries} | Hits: ${data.redis_stats.keyspace_hits} | Misses: ${data.redis_stats.keyspace_misses}`;
+      }
 
       document.getElementById("statusText").textContent = `Режим: ${data.query_mode} | Показано: ${data.count}`;
       document.getElementById("totalText").textContent = `Усього документів у MongoDB: ${data.total_in_db}`;
@@ -286,6 +394,11 @@ HTML_PAGE = """
       }
     }
 
+    async function clearRedisCache() {
+      await fetch("/api/cache/clear", { method: "POST" });
+      await loadTracks();
+    }
+
     function resetFilters() {
       document.getElementById("qArtist").value = "";
       document.getElementById("qTitle").value = "";
@@ -299,12 +412,56 @@ HTML_PAGE = """
       }[s]));
     }
 
+    async function runMapReduce() {
+      const q = document.getElementById("mrQuery").value;
+      const minYear = document.getElementById("mrMinYear").value || "1975";
+      const maxYear = document.getElementById("mrMaxYear").value || "2024";
+      const params = new URLSearchParams({ q, min_year: minYear, max_year: maxYear });
+
+      document.getElementById("mrSummary").textContent = "Виконується Map на 3 шардах та Reduce...";
+      const res = await fetch("/api/mapreduce?" + params.toString());
+      const data = await res.json();
+
+      const perShardText = data.shard_breakdown
+        .map(s => `${s.shard}: ${s.matched_docs}`)
+        .join(" | ");
+      document.getElementById("mrSummary").textContent =
+        `Запит: "${data.query}" (${data.year_range}) | Усього зібрано: ${data.total_matched} треків (${perShardText})`;
+
+      const genreBody = document.getElementById("mrGenreBody");
+      genreBody.innerHTML = "";
+      for (const row of data.reduced_by_genre) {
+        const tr = document.createElement("tr");
+        tr.innerHTML = `
+          <td><span class="badge">${escapeHtml(row.genre)}</span></td>
+          <td><strong>${row.total_tracks}</strong></td>
+          <td>${row.avg_duration_sec} с</td>
+          <td>${escapeHtml(row.shards.join(", "))}</td>
+        `;
+        genreBody.appendChild(tr);
+      }
+
+      const samplesBody = document.getElementById("mrSamplesBody");
+      samplesBody.innerHTML = "";
+      for (const item of data.sample_tracks) {
+        const tr = document.createElement("tr");
+        tr.innerHTML = `
+          <td><span class="badge">${escapeHtml(item.shard)}</span></td>
+          <td>${escapeHtml(item.artist_name)}</td>
+          <td><strong>${escapeHtml(item.title)}</strong></td>
+          <td>${escapeHtml(item.genre)}</td>
+          <td>${item.release_year}</td>
+        `;
+        samplesBody.appendChild(tr);
+      }
+    }
+
     loadTracks();
+    runMapReduce();
   </script>
 </body>
 </html>
 """
-
 
 @app.get("/", response_class=HTMLResponse)
 def index():

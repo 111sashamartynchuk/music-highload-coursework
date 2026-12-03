@@ -26,6 +26,14 @@ services:
     ports:
       - "5433:5432"
 
+
+  redis:
+    image: redis:7-alpine
+    container_name: music_redis
+    restart: always
+    ports:
+      - "6379:6379"
+
   mongo:
     image: mongo:7
     container_name: music_db_mongo
@@ -36,3 +44,4 @@ services:
 
 volumes:
   mongo_data:
+
