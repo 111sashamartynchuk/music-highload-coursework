@@ -1,12 +1,17 @@
 import asyncio
+from difflib import SequenceMatcher
 import json
+import os
+import re
 import time
 from typing import Optional
 from uuid import UUID, uuid4
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse, StreamingResponse
+import psycopg2
 from pydantic import BaseModel
+from pymongo import MongoClient
 import uvicorn
 
 from migrate_db import DatabaseMigrator
@@ -81,6 +86,138 @@ class TrackController:
             source_link=dto.source_link,
         )
 
+    @staticmethod
+    def _to_uuid(val) -> Optional[UUID]:
+        if not val:
+            return None
+        try:
+            return val if isinstance(val, UUID) else UUID(str(val))
+        except Exception:
+            return None
+
+    def _search_combined_with_ranking(
+            self,
+            artist: Optional[str],
+            title: Optional[str],
+            genre: Optional[str],
+            limit: int,
+    ):
+        """Комбінований пошук (виконавець + назва + жанр) із ранжуванням та нечітким пошуком (Fuzzy)."""
+        query: dict = {}
+        artist_clean = artist.strip() if artist else ""
+        title_clean = title.strip() if title else ""
+        genre_clean = genre.strip() if genre else ""
+
+        if artist_clean:
+            query["artist.name"] = {"$regex": re.escape(artist_clean), "$options": "i"}
+        if title_clean:
+            query["title"] = {"$regex": re.escape(title_clean), "$options": "i"}
+        if genre_clean:
+            query["artist.genre"] = genre_clean
+
+        if not query:
+            dtos = self.service.filter_by_genre_and_year("Rock", 1975, 2024, limit=limit)
+            return dtos, "за замовчуванням (жанр Rock, перші 25 записів)"
+
+        fetch_limit = max(limit * 15, 300) if title_clean else limit
+        docs = list(metadata_repo.collection.find(query).limit(fetch_limit))
+        is_fuzzy = False
+
+        # Якщо точний пошук нічого не знайшов — вмикаємо нечіткий пошук (для помилок у словах)
+        if not docs and (artist_clean or title_clean):
+            fuzzy_query: dict = {}
+            if genre_clean:
+                fuzzy_query["artist.genre"] = genre_clean
+
+            # 1. Нечіткий пошук виконавця (серед 643 унікальних артистів)
+            if artist_clean:
+                exact_artists = metadata_repo.collection.distinct(
+                    "artist.name",
+                    {"artist.name": {"$regex": re.escape(artist_clean), "$options": "i"}},
+                )
+                if exact_artists:
+                    fuzzy_query["artist.name"] = {"$in": exact_artists}
+                else:
+                    all_artists = metadata_repo.collection.distinct("artist.name")
+                    a_low = artist_clean.lower()
+                    matched_artists = [
+                        a for a in all_artists
+                        if SequenceMatcher(None, a_low, a.lower()).ratio() >= 0.65
+                    ]
+                    if matched_artists:
+                        fuzzy_query["artist.name"] = {"$in": matched_artists}
+
+            # 2. Нечіткий пошук назви через 3-літерні фрагменти (напр. "lovee" -> "lov|ove|vee")
+            if title_clean:
+                t_low = title_clean.lower()
+                n = 3 if len(t_low) >= 4 else 2
+                grams = [re.escape(t_low[i: i + n]) for i in range(max(1, len(t_low) - n + 1))]
+                fuzzy_query["title"] = {"$regex": "|".join(set(grams)), "$options": "i"}
+
+            if fuzzy_query:
+                docs = list(metadata_repo.collection.find(fuzzy_query).limit(500))
+                is_fuzzy = True
+
+        dtos = [
+            TrackMetadataDTO(
+                id=self._to_uuid(d.get("_id")) or uuid4(),
+                title=d.get("title", ""),
+                artist_name=d.get("artist", {}).get("name", ""),
+                album_title=d.get("album", {}).get("title", ""),
+                genre=d.get("artist", {}).get("genre", ""),
+                release_year=int(d.get("album", {}).get("release_year", 2000)),
+                duration_sec=int(d.get("duration_sec", 0)),
+                source_link=d.get("source_link", ""),
+                artist_id=self._to_uuid(d.get("artist", {}).get("id")),
+                album_id=self._to_uuid(d.get("album", {}).get("id")),
+            )
+            for d in docs
+        ]
+
+        if title_clean:
+            q = title_clean.lower()
+            word_re = re.compile(rf"\b{re.escape(q)}\b")
+
+            def best_word_similarity(text: str) -> float:
+                words = re.findall(r"[a-zа-яіїєґ0-9']+", text)
+                best = SequenceMatcher(None, q, text).ratio()
+                for w in words:
+                    score = SequenceMatcher(None, q, w).ratio()
+                    if score > best:
+                        best = score
+                return best
+
+            if is_fuzzy:
+                # Відсіюємо випадкові збіги, залишаємо лише справді схожі слова (>= 0.68)
+                dtos = [d for d in dtos if best_word_similarity(d.title.lower()) >= 0.68]
+
+            def relevance_key(dto: TrackMetadataDTO):
+                t = dto.title.strip().lower()
+                if t == q:
+                    tier = 0
+                elif t.startswith(q):
+                    tier = 1
+                elif word_re.search(t):
+                    tier = 2
+                else:
+                    tier = 3
+                sim = best_word_similarity(t)
+                return (tier, -sim, len(t), t)
+
+            dtos.sort(key=relevance_key)
+
+        active_filters = []
+        if artist_clean:
+            active_filters.append(f"виконавець='{artist_clean}'")
+        if title_clean:
+            active_filters.append(f"назва='{title_clean}' (за релевантністю)")
+        if genre_clean:
+            active_filters.append(f"жанр='{genre_clean}'")
+
+        prefix = "нечіткий пошук (виправлення помилок): " if is_fuzzy else "комбінований пошук: "
+        mode = prefix + ", ".join(active_filters)
+        return dtos[:limit], mode
+
     def search_tracks(
         self,
         artist: Optional[str] = None,
@@ -114,22 +251,9 @@ class TrackController:
                 )
             return cached
 
-        if artist and artist.strip():
-            dtos = self.service.search_by_artist(artist.strip(), limit=limit)
-            mode = f"пошук за виконавцем: '{artist.strip()}'"
-        elif title and title.strip():
-            dtos = self.service.search_by_title(title.strip(), limit=limit)
-            mode = f"пошук за назвою: '{title.strip()}'"
-        elif genre and genre.strip():
-            dtos = self.service.filter_by_genre_and_year(
-                genre.strip(), 1900, 2030, limit=limit
-            )
-            mode = f"фільтр за жанром: '{genre.strip()}'"
-        else:
-            dtos = self.service.filter_by_genre_and_year(
-                "Rock", 1975, 2024, limit=limit
-            )
-            mode = "за замовчуванням (жанр Rock, перші 25 записів)"
+        dtos, mode = self._search_combined_with_ranking(
+            artist=artist, title=title, genre=genre, limit=limit
+        )
 
         items_payload = [self._dto_to_response(d).model_dump() for d in dtos]
         result = {
@@ -186,6 +310,58 @@ class TrackController:
 track_controller = TrackController(service=metadata_service)
 
 
+@app.get("/api/health", response_model=dict)
+def api_health():
+    status = {}
+
+    # 1. MongoDB Primary (27017)
+    try:
+        cnt = metadata_service.get_total_count()
+        status["mongodb"] = {"ok": True, "detail": f"OK ({cnt} треків)"}
+    except Exception as exc:
+        status["mongodb"] = {"ok": False, "detail": f"DOWN: {exc}"}
+
+    # 2. Redis Cache (6379)
+    try:
+        redis_ok = bool(search_cache.client and search_cache.client.ping())
+        status["redis"] = {
+            "ok": redis_ok,
+            "detail": "OK (TTL=300с)" if redis_ok else "DOWN (Graceful Degradation)",
+        }
+    except Exception:
+        status["redis"] = {"ok": False, "detail": "DOWN (Graceful Degradation)"}
+
+    # 3. PostgreSQL (5433)
+    try:
+        pg_dsn = os.getenv(
+            "DATABASE_URL", "postgresql://postgres:postgres@localhost:5433/postgres"
+        )
+        conn = psycopg2.connect(pg_dsn, connect_timeout=2)
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM tracks;")
+            pg_cnt = cur.fetchone()[0]
+        conn.close()
+        status["postgres"] = {"ok": True, "detail": f"OK ({pg_cnt} треків, 3NF)"}
+    except Exception:
+        status["postgres"] = {"ok": False, "detail": "DOWN / Недоступний"}
+
+    # 4. MongoDB Replica Set rs0 (27018-27020)
+    try:
+        rs_uri = os.getenv(
+            "MONGO_REPLICA_URI",
+            "mongodb://host.docker.internal:27018,host.docker.internal:27019,host.docker.internal:27020/?replicaSet=rs0",
+        )
+        rs_client = MongoClient(rs_uri, serverSelectionTimeoutMS=1500)
+        hello = rs_client.admin.command("hello")
+        primary = hello.get("primary", "unknown")
+        rs_client.close()
+        status["replica_set"] = {"ok": True, "detail": f"Primary: {primary}"}
+    except Exception:
+        status["replica_set"] = {"ok": False, "detail": "Не запущено / Немає кворуму"}
+
+    return status
+
+
 @app.get("/api/tracks", response_model=dict)
 def api_get_tracks(
     artist: Optional[str] = Query(default=None),
@@ -236,14 +412,14 @@ def api_migrate(payload: MigrationRequest):
     )
     try:
         if payload.mode == "mongo_to_mongo":
-            uri = payload.target_uri.strip() or "mongodb://localhost:27017/"
+            uri = payload.target_uri.strip() or os.getenv("MONGO_URI", "mongodb://localhost:27017/")
             result = db_migrator.migrate_mongo_to_mongo(
                 target_mongo_uri=uri,
                 target_db=payload.target_db.strip() or "music_catalog_migrated",
                 limit=lim,
             )
         else:
-            dsn = payload.target_uri.strip() or None
+            dsn = payload.target_uri.strip() or os.getenv("DATABASE_URL") or None
             result = db_migrator.migrate_mongo_to_postgres(pg_dsn=dsn, limit=lim)
 
         app_logger.info(
@@ -335,7 +511,7 @@ HTML_PAGE = """
   <title>Music Catalog — MongoDB + Redis + Sharded MapReduce + Migration + Logs</title>
   <style>
     body { font-family: Arial, sans-serif; background: #14161f; color: #f1f5f9; margin: 0; padding: 24px; }
-    .container { max-width: 980px; margin: 0 auto; }
+    .container { max-width: 1040px; margin: 0 auto; }
     h1 { margin-top: 0; color: #93c5fd; }
     .flow { background: #1e2230; padding: 12px 16px; border-radius: 8px; margin-bottom: 18px; font-size: 14px; color: #cbd5e1; border-left: 4px solid #60a5fa; }
     .panel { background: #1e2230; padding: 16px; border-radius: 10px; margin-bottom: 18px; }
@@ -376,6 +552,14 @@ HTML_PAGE = """
 <body>
   <div class="container">
     <h1>Music Catalog — Перегляд та пошук треків (MongoDB + Redis)</h1>
+
+    <div class="panel" style="border: 1px solid #38bdf8; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
+      <div id="healthBadges" style="display: flex; gap: 8px; flex-wrap: wrap; font-size: 13px;">
+        <span class="badge">Перевірка сервісів...</span>
+      </div>
+      <button class="secondary" onclick="loadHealth()">Оновити статус БД</button>
+    </div>
+
     <div class="flow">
       <strong>Повний флоу:</strong> UI (Браузер) &rarr; <code>TrackController</code> &rarr; <code>TrackMetadataService</code> &rarr; <strong><code>Redis Cache</code> (HIT)</strong> або <code>TrackMetadataRepository &rarr; MongoDB (track_cards)</code> &rarr; назад на UI
     </div>
@@ -450,6 +634,7 @@ HTML_PAGE = """
           <th>Жанр</th>
           <th>Рік</th>
           <th>Тривалість</th>
+          <th>Посилання</th>
         </tr>
       </thead>
       <tbody id="tracksBody"></tbody>
@@ -549,6 +734,26 @@ HTML_PAGE = """
   </div>
 
   <script>
+    async function loadHealth() {
+      try {
+        const res = await fetch("/api/health");
+        const h = await res.json();
+        const labels = {
+          mongodb: "MongoDB",
+          redis: "Redis",
+          postgres: "PostgreSQL",
+          replica_set: "Replica Set rs0"
+        };
+        const box = document.getElementById("healthBadges");
+        box.innerHTML = Object.entries(labels).map(([k, title]) => {
+          const item = h[k] || { ok: false, detail: "N/A" };
+          const bg = item.ok ? "#065f46" : "#7f1d1d";
+          const fg = item.ok ? "#a7f3d0" : "#fecaca";
+          return `<span class="badge" style="background:${bg}; color:${fg}; padding:4px 10px;">${title}: ${escapeHtml(item.detail)}</span>`;
+        }).join("");
+      } catch (e) {}
+    }
+
     async function loadTracks() {
       const artist = document.getElementById("qArtist").value;
       const title = document.getElementById("qTitle").value;
@@ -560,6 +765,10 @@ HTML_PAGE = """
 
       document.getElementById("statusText").textContent = "Виконується запит...";
       const res = await fetch("/api/tracks?" + params.toString());
+      if (!res.ok) {
+        document.getElementById("statusText").textContent = `Помилка сервера (${res.status})`;
+        return;
+      }
       const data = await res.json();
 
       const badge = document.getElementById("cacheBadge");
@@ -579,10 +788,19 @@ HTML_PAGE = """
       const tbody = document.getElementById("tracksBody");
       tbody.innerHTML = "";
       if (!data.items.length) {
-        tbody.innerHTML = `<tr><td colspan="6">Записів не знайдено</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="7">Записів не знайдено</td></tr>`;
         return;
       }
       for (const item of data.items) {
+        const rawLink = (item.source_link || "").trim();
+        let linkHtml = `<span style="color:#64748b;">—</span>`;
+        if (rawLink) {
+          const href = rawLink.startsWith("http")
+            ? rawLink
+            : `https://www.lyricsfreak.com${rawLink.startsWith("/") ? "" : "/"}${rawLink}`;
+          linkHtml = `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer" style="color:#60a5fa; text-decoration:none;">Відкрити ↗</a>`;
+        }
+
         const tr = document.createElement("tr");
         tr.innerHTML = `
           <td>${escapeHtml(item.artist_name)}</td>
@@ -591,6 +809,7 @@ HTML_PAGE = """
           <td><span class="badge">${escapeHtml(item.genre)}</span></td>
           <td>${item.release_year}</td>
           <td>${item.duration_sec} с</td>
+          <td>${linkHtml}</td>
         `;
         tbody.appendChild(tr);
       }
@@ -796,6 +1015,8 @@ HTML_PAGE = """
       };
     }
 
+    loadHealth();
+    setInterval(loadHealth, 5000);
     loadLogs();
     connectLogStream();
     loadTracks();
@@ -812,4 +1033,5 @@ def index():
 
 
 if __name__ == "__main__":
-    uvicorn.run("ui_app:app", host="127.0.0.1", port=8000, reload=False)
+    port = int(os.getenv("PORT", "8000"))
+    uvicorn.run("ui_app:app", host="0.0.0.0", port=port, reload=False)

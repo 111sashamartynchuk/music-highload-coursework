@@ -14,7 +14,7 @@ def check_cluster_status(client: MongoClient):
 
 def main():
     client = MongoClient(REPLICA_URI, serverSelectionTimeoutMS=8000)
-    print("=== ПЕРЕВІРКА РЕПЛІКАЦІЇ MONGODB (REPLICA SET rs0) ===")
+    print(" ПЕРЕВІРКА РЕПЛІКАЦІЇ MONGODB (REPLICA SET rs0) ")
     check_cluster_status(client)
 
     db = client["music_catalog_ha"]
