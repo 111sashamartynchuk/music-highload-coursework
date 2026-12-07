@@ -18,6 +18,7 @@ from migrate_db import DatabaseMigrator
 from src.application.handlers import TrackMetadataService
 from src.domain.models import TrackMetadataDTO
 from src.infrastructure.cache import RedisSearchCache
+from src.infrastructure.generator import SyntheticTrackGenerator
 from src.infrastructure.log_manager import app_logger, log_manager
 from src.infrastructure.repositories import (
     ShardedTrackMetadataRepository,
@@ -33,6 +34,9 @@ sharded_repo = ShardedTrackMetadataRepository(num_shards=3)
 
 search_cache = RedisSearchCache(ttl_seconds=300)
 db_migrator = DatabaseMigrator()
+track_generator = SyntheticTrackGenerator(
+    collection=metadata_repo.collection, logger=app_logger
+)
 
 
 class CreateTrackRequest(BaseModel):
@@ -67,6 +71,10 @@ class LogLevelRequest(BaseModel):
     level: str = "INFO"
 
 
+class GeneratorRateRequest(BaseModel):
+    rate: int = 50
+
+
 class TrackController:
     """Контролер: приймає запит із UI, викликає сервіс і повертає DTO назад."""
 
@@ -96,11 +104,11 @@ class TrackController:
             return None
 
     def _search_combined_with_ranking(
-            self,
-            artist: Optional[str],
-            title: Optional[str],
-            genre: Optional[str],
-            limit: int,
+        self,
+        artist: Optional[str],
+        title: Optional[str],
+        genre: Optional[str],
+        limit: int,
     ):
         """Комбінований пошук (виконавець + назва + жанр) із ранжуванням та нечітким пошуком (Fuzzy)."""
         query: dict = {}
@@ -129,7 +137,7 @@ class TrackController:
             if genre_clean:
                 fuzzy_query["artist.genre"] = genre_clean
 
-            # 1. Нечіткий пошук виконавця (серед 643 унікальних артистів)
+            # 1. Нечіткий пошук виконавця
             if artist_clean:
                 exact_artists = metadata_repo.collection.distinct(
                     "artist.name",
@@ -141,17 +149,21 @@ class TrackController:
                     all_artists = metadata_repo.collection.distinct("artist.name")
                     a_low = artist_clean.lower()
                     matched_artists = [
-                        a for a in all_artists
+                        a
+                        for a in all_artists
                         if SequenceMatcher(None, a_low, a.lower()).ratio() >= 0.65
                     ]
                     if matched_artists:
                         fuzzy_query["artist.name"] = {"$in": matched_artists}
 
-            # 2. Нечіткий пошук назви через 3-літерні фрагменти (напр. "lovee" -> "lov|ove|vee")
+            # 2. Нечіткий пошук назви через 3-літерні фрагменти
             if title_clean:
                 t_low = title_clean.lower()
                 n = 3 if len(t_low) >= 4 else 2
-                grams = [re.escape(t_low[i: i + n]) for i in range(max(1, len(t_low) - n + 1))]
+                grams = [
+                    re.escape(t_low[i : i + n])
+                    for i in range(max(1, len(t_low) - n + 1))
+                ]
                 fuzzy_query["title"] = {"$regex": "|".join(set(grams)), "$options": "i"}
 
             if fuzzy_query:
@@ -188,8 +200,9 @@ class TrackController:
                 return best
 
             if is_fuzzy:
-                # Відсіюємо випадкові збіги, залишаємо лише справді схожі слова (>= 0.68)
-                dtos = [d for d in dtos if best_word_similarity(d.title.lower()) >= 0.68]
+                dtos = [
+                    d for d in dtos if best_word_similarity(d.title.lower()) >= 0.68
+                ]
 
             def relevance_key(dto: TrackMetadataDTO):
                 t = dto.title.strip().lower()
@@ -214,7 +227,11 @@ class TrackController:
         if genre_clean:
             active_filters.append(f"жанр='{genre_clean}'")
 
-        prefix = "нечіткий пошук (виправлення помилок): " if is_fuzzy else "комбінований пошук: "
+        prefix = (
+            "нечіткий пошук (виправлення помилок): "
+            if is_fuzzy
+            else "комбінований пошук: "
+        )
         mode = prefix + ", ".join(active_filters)
         return dtos[:limit], mode
 
@@ -362,6 +379,33 @@ def api_health():
     return status
 
 
+@app.get("/api/generator/stats", response_model=dict)
+def api_generator_stats():
+    return track_generator.get_stats()
+
+
+@app.post("/api/generator/start", response_model=dict)
+def api_generator_start(payload: GeneratorRateRequest):
+    return track_generator.start(rate=payload.rate)
+
+
+@app.post("/api/generator/stop", response_model=dict)
+def api_generator_stop():
+    return track_generator.stop()
+
+
+@app.post("/api/generator/rate", response_model=dict)
+def api_generator_rate(payload: GeneratorRateRequest):
+    return track_generator.set_rate(rate=payload.rate)
+
+
+@app.post("/api/generator/cleanup", response_model=dict)
+def api_generator_cleanup():
+    deleted = track_generator.cleanup_synthetic()
+    search_cache.invalidate_all_searches()
+    return {"deleted": deleted, "stats": track_generator.get_stats()}
+
+
 @app.get("/api/tracks", response_model=dict)
 def api_get_tracks(
     artist: Optional[str] = Query(default=None),
@@ -407,12 +451,12 @@ def api_clear_cache():
 @app.post("/api/migrate", response_model=dict)
 def api_migrate(payload: MigrationRequest):
     lim = payload.limit if payload.limit > 0 else None
-    app_logger.info(
-        f"Запуск міграції: mode={payload.mode}, limit={payload.limit}"
-    )
+    app_logger.info(f"Запуск міграції: mode={payload.mode}, limit={payload.limit}")
     try:
         if payload.mode == "mongo_to_mongo":
-            uri = payload.target_uri.strip() or os.getenv("MONGO_URI", "mongodb://localhost:27017/")
+            uri = payload.target_uri.strip() or os.getenv(
+                "MONGO_URI", "mongodb://localhost:27017/"
+            )
             result = db_migrator.migrate_mongo_to_mongo(
                 target_mongo_uri=uri,
                 target_db=payload.target_db.strip() or "music_catalog_migrated",
@@ -508,7 +552,7 @@ HTML_PAGE = """
 <html lang="uk">
 <head>
   <meta charset="UTF-8" />
-  <title>Music Catalog — MongoDB + Redis + Sharded MapReduce + Migration + Logs</title>
+  <title>Music Catalog — MongoDB + Redis + Generator + Sharded MapReduce + Logs</title>
   <style>
     body { font-family: Arial, sans-serif; background: #14161f; color: #f1f5f9; margin: 0; padding: 24px; }
     .container { max-width: 1040px; margin: 0 auto; }
@@ -574,6 +618,31 @@ HTML_PAGE = """
       <div style="text-align: right;">
         <div id="redisStatsText" style="font-size: 13px; color: #cbd5e1; margin-bottom: 6px;"></div>
         <button class="secondary" onclick="clearRedisCache()">Очистити кеш Redis</button>
+      </div>
+    </div>
+
+    <div class="panel" style="border: 1px solid #06b6d4;">
+      <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
+        <h3 style="margin: 0;">Генератор потоку даних (10 – 5000 док/с)</h3>
+        <span id="genStatusBadge" class="badge" style="background: #334155; color: #e2e8f0;">Зупинено</span>
+      </div>
+
+      <div class="row" style="margin-top: 12px; align-items: center;">
+        <label style="font-size: 13px; color: #cbd5e1;">Швидкість (док/с):</label>
+        <input id="genRateSlider" type="range" min="10" max="5000" step="10" value="50"
+               style="width: 220px; padding: 0;"
+               oninput="syncGenRate(this.value)" onchange="applyGenRate()" />
+        <input id="genRateInput" type="number" min="10" max="5000" step="10" value="50"
+               style="width: 95px;"
+               onchange="syncGenRate(this.value); applyGenRate();" />
+
+        <button onclick="startGenerator()" style="background: #0891b2;">Старт</button>
+        <button class="secondary" onclick="stopGenerator()">Стоп</button>
+        <button class="secondary" onclick="cleanupGenerator()" title="Видалити тестові записи генератора">Очистити тестові</button>
+      </div>
+
+      <div id="genStatsBar" style="margin-top: 10px; font-size: 13px; color: #67e8f9;">
+        Згенеровано: 0 | Збережено в БД: 0 | Фактична швидкість: 0 док/с | Усього в MongoDB: —
       </div>
     </div>
 
@@ -734,6 +803,64 @@ HTML_PAGE = """
   </div>
 
   <script>
+    function syncGenRate(val) {
+      document.getElementById("genRateSlider").value = val;
+      document.getElementById("genRateInput").value = val;
+    }
+
+    function renderGenStats(s) {
+      const badge = document.getElementById("genStatusBadge");
+      badge.textContent = s.running ? `ПРАЦЮЄ (${s.actual_rate} док/с)` : "Зупинено";
+      badge.style.background = s.running ? "#065f46" : "#334155";
+      badge.style.color = s.running ? "#a7f3d0" : "#e2e8f0";
+      document.getElementById("genStatsBar").textContent =
+        `Згенеровано: ${s.total_generated} | Збережено в БД: ${s.total_saved} | ` +
+        `Ціль: ${s.target_rate} док/с | Фактична: ${s.actual_rate} док/с | Усього в MongoDB: ${s.total_in_db}`;
+      if (s.total_in_db >= 0) {
+        document.getElementById("totalText").textContent = `Усього документів у MongoDB: ${s.total_in_db}`;
+      }
+    }
+
+    async function loadGeneratorStats() {
+      try {
+        const res = await fetch("/api/generator/stats");
+        renderGenStats(await res.json());
+      } catch (e) {}
+    }
+
+    async function startGenerator() {
+      const rate = parseInt(document.getElementById("genRateInput").value || "50", 10);
+      const res = await fetch("/api/generator/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ rate })
+      });
+      renderGenStats(await res.json());
+    }
+
+    async function stopGenerator() {
+      const res = await fetch("/api/generator/stop", { method: "POST" });
+      renderGenStats(await res.json());
+      loadHealth();
+    }
+
+    async function applyGenRate() {
+      const rate = parseInt(document.getElementById("genRateInput").value || "50", 10);
+      const res = await fetch("/api/generator/rate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ rate })
+      });
+      renderGenStats(await res.json());
+    }
+
+    async function cleanupGenerator() {
+      const res = await fetch("/api/generator/cleanup", { method: "POST" });
+      const data = await res.json();
+      renderGenStats(data.stats);
+      loadHealth();
+    }
+
     async function loadHealth() {
       try {
         const res = await fetch("/api/health");
@@ -840,6 +967,7 @@ HTML_PAGE = """
         document.getElementById("cAlbum").value = "";
         document.getElementById("qArtist").value = artist_name;
         await loadTracks();
+        await loadHealth();
       } else {
         alert("Помилка при збереженні запису");
       }
@@ -932,6 +1060,7 @@ HTML_PAGE = """
         `Джерело: ${data.source}\n` +
         `Призначення: ${data.target}\n` +
         `Перенесено та підтверджено записів: ${data.verified_target_records} за ${data.elapsed_sec} с` + extra;
+      loadHealth();
     }
 
     function renderLogLine(entry) {
@@ -1015,6 +1144,8 @@ HTML_PAGE = """
       };
     }
 
+    loadGeneratorStats();
+    setInterval(loadGeneratorStats, 1000);
     loadHealth();
     setInterval(loadHealth, 5000);
     loadLogs();

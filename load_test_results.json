@@ -1,0 +1,54 @@
+[
+  {
+    "stage": "1. Redis HIT (concurrency=4)",
+    "requests": 100,
+    "concurrency": 4,
+    "ok": 100,
+    "errors": 0,
+    "elapsed_sec": 0.1,
+    "rps": 975.6,
+    "avg_ms": 4.05,
+    "p50_ms": 3.86,
+    "p95_ms": 5.75,
+    "p99_ms": 7.57
+  },
+  {
+    "stage": "2. Redis HIT (concurrency=10)",
+    "requests": 250,
+    "concurrency": 10,
+    "ok": 250,
+    "errors": 0,
+    "elapsed_sec": 0.24,
+    "rps": 1032.3,
+    "avg_ms": 9.52,
+    "p50_ms": 8.54,
+    "p95_ms": 14.5,
+    "p99_ms": 31.11
+  },
+  {
+    "stage": "3. Redis HIT (concurrency=20)",
+    "requests": 500,
+    "concurrency": 20,
+    "ok": 500,
+    "errors": 0,
+    "elapsed_sec": 0.45,
+    "rps": 1118.7,
+    "avg_ms": 17.63,
+    "p50_ms": 17.42,
+    "p95_ms": 22.64,
+    "p99_ms": 25.04
+  },
+  {
+    "stage": "4. MongoDB Read (concurrency=5)",
+    "requests": 30,
+    "concurrency": 5,
+    "ok": 30,
+    "errors": 0,
+    "elapsed_sec": 0.5,
+    "rps": 59.8,
+    "avg_ms": 82.12,
+    "p50_ms": 79.45,
+    "p95_ms": 95.68,
+    "p99_ms": 101.1
+  }
+]
