@@ -25,7 +25,7 @@ from src.infrastructure.repositories import (
     TrackMetadataRepository,
 )
 
-app = FastAPI(title="Music Catalog UI — MongoDB Flow")
+app = FastAPI(title="Music Catalog UI — Highload Dashboard")
 
 # Ініціалізуємо ланцюжок: Репозиторій -> Сервіс -> Контролер
 metadata_repo = TrackMetadataRepository()
@@ -131,13 +131,11 @@ class TrackController:
         docs = list(metadata_repo.collection.find(query).limit(fetch_limit))
         is_fuzzy = False
 
-        # Якщо точний пошук нічого не знайшов — вмикаємо нечіткий пошук (для помилок у словах)
         if not docs and (artist_clean or title_clean):
             fuzzy_query: dict = {}
             if genre_clean:
                 fuzzy_query["artist.genre"] = genre_clean
 
-            # 1. Нечіткий пошук виконавця
             if artist_clean:
                 exact_artists = metadata_repo.collection.distinct(
                     "artist.name",
@@ -156,7 +154,6 @@ class TrackController:
                     if matched_artists:
                         fuzzy_query["artist.name"] = {"$in": matched_artists}
 
-            # 2. Нечіткий пошук назви через 3-літерні фрагменти
             if title_clean:
                 t_low = title_clean.lower()
                 n = 3 if len(t_low) >= 4 else 2
@@ -331,14 +328,12 @@ track_controller = TrackController(service=metadata_service)
 def api_health():
     status = {}
 
-    # 1. MongoDB Primary (27017)
     try:
         cnt = metadata_service.get_total_count()
         status["mongodb"] = {"ok": True, "detail": f"OK ({cnt} треків)"}
     except Exception as exc:
         status["mongodb"] = {"ok": False, "detail": f"DOWN: {exc}"}
 
-    # 2. Redis Cache (6379)
     try:
         redis_ok = bool(search_cache.client and search_cache.client.ping())
         status["redis"] = {
@@ -348,7 +343,6 @@ def api_health():
     except Exception:
         status["redis"] = {"ok": False, "detail": "DOWN (Graceful Degradation)"}
 
-    # 3. PostgreSQL (5433)
     try:
         pg_dsn = os.getenv(
             "DATABASE_URL", "postgresql://postgres:postgres@localhost:5433/postgres"
@@ -362,7 +356,6 @@ def api_health():
     except Exception:
         status["postgres"] = {"ok": False, "detail": "DOWN / Недоступний"}
 
-    # 4. MongoDB Replica Set rs0 (27018-27020)
     try:
         rs_uri = os.getenv(
             "MONGO_REPLICA_URI",
@@ -547,278 +540,893 @@ async def api_logs_stream():
     )
 
 
-HTML_PAGE = """
+HTML_PAGE = r"""
 <!DOCTYPE html>
 <html lang="uk">
 <head>
   <meta charset="UTF-8" />
-  <title>Music Catalog — MongoDB + Redis + Generator + Sharded MapReduce + Logs</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Music Catalog — Highload Control Center</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
   <style>
-    body { font-family: Arial, sans-serif; background: #14161f; color: #f1f5f9; margin: 0; padding: 24px; }
-    .container { max-width: 1040px; margin: 0 auto; }
-    h1 { margin-top: 0; color: #93c5fd; }
-    .flow { background: #1e2230; padding: 12px 16px; border-radius: 8px; margin-bottom: 18px; font-size: 14px; color: #cbd5e1; border-left: 4px solid #60a5fa; }
-    .panel { background: #1e2230; padding: 16px; border-radius: 10px; margin-bottom: 18px; }
-    .row { display: flex; gap: 10px; flex-wrap: wrap; }
-    input, select, button { padding: 9px 12px; border-radius: 6px; border: 1px solid #334155; font-size: 14px; }
-    input, select { background: #0f172a; color: #f8fafc; }
-    button { background: #2563eb; color: #fff; border: none; cursor: pointer; font-weight: 600; }
-    button:hover { background: #1d4ed8; }
-    button.secondary { background: #334155; }
-    button.secondary:hover { background: #475569; }
-    .meta-bar { display: flex; justify-content: space-between; margin-bottom: 12px; color: #94a3b8; font-size: 14px; }
-    table { width: 100%; border-collapse: collapse; background: #1e2230; border-radius: 10px; overflow: hidden; }
-    th, td { padding: 10px 12px; text-align: left; border-bottom: 1px solid #2d3548; font-size: 14px; }
-    th { background: #262d40; color: #e2e8f0; }
-    tr:hover { background: #23293b; }
-    .badge { background: #1e3a8a; color: #bfdbfe; padding: 2px 8px; border-radius: 999px; font-size: 12px; }
-    .log-console {
-      background: #0b0f19;
-      border: 1px solid #334155;
+    :root {
+      --bg: #0b1020;
+      --surface: #131a2e;
+      --surface-2: #1b2440;
+      --border: #283556;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --blue: #3b82f6;
+      --blue-hover: #2563eb;
+      --cyan: #06b6d4;
+      --emerald: #10b981;
+      --amber: #f59e0b;
+      --purple: #a855f7;
+      --red: #ef4444;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: radial-gradient(circle at top right, #162244 0%, var(--bg) 55%);
+      color: var(--text);
+      margin: 0;
+      min-height: 100vh;
+    }
+
+    /* Sticky top bar */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: rgba(11, 16, 32, 0.88);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 24px;
+    }
+    .topbar-inner {
+      max-width: 1180px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .brand-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .brand-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--emerald);
+      box-shadow: 0 0 12px var(--emerald);
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      background: linear-gradient(90deg, #93c5fd, #67e8f9);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+    .brand-sub {
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .health-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .health-badges {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .container {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 20px 24px 48px;
+    }
+
+    /* Tabs */
+    .tabs {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 18px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 10px;
+    }
+    .tab-btn {
+      background: transparent;
+      color: var(--muted);
+      border: 1px solid transparent;
+      padding: 9px 16px;
       border-radius: 8px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.18s ease;
+    }
+    .tab-btn:hover {
+      background: var(--surface);
+      color: var(--text);
+    }
+    .tab-btn.active {
+      background: linear-gradient(135deg, #1d4ed8, #0284c7);
+      color: #fff;
+      box-shadow: 0 4px 14px rgba(37, 99, 235, 0.35);
+    }
+    .tab-pane { display: none; }
+    .tab-pane.active { display: block; animation: fadeIn 0.2s ease; }
+    @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+
+    /* Cards & Panels */
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 18px;
+      margin-bottom: 16px;
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
+    }
+    .panel h3 {
+      margin: 0 0 12px 0;
+      font-size: 16px;
+      font-weight: 700;
+      color: #e2e8f0;
+    }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .kpi-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 16px;
+    }
+    .kpi-label {
+      font-size: 12px;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .kpi-val {
+      font-size: 22px;
+      font-weight: 700;
+      margin-top: 4px;
+      color: #f8fafc;
+    }
+    .kpi-sub {
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 3px;
+      word-break: break-all;
+    }
+
+    .charts-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+      gap: 16px;
+      margin-bottom: 16px;
+    }
+    .chart-box {
+      position: relative;
+      height: 270px;
+      width: 100%;
+    }
+
+    .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    input, select, button {
+      padding: 9px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      font-size: 14px;
+      font-family: inherit;
+    }
+    input, select {
+      background: #0b1224;
+      color: var(--text);
+      outline: none;
+    }
+    input:focus, select:focus {
+      border-color: var(--blue);
+      box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.2);
+    }
+    button {
+      background: var(--blue);
+      color: #fff;
+      border: none;
+      cursor: pointer;
+      font-weight: 600;
+      transition: background 0.15s ease, transform 0.08s ease;
+    }
+    button:hover { background: var(--blue-hover); }
+    button:active { transform: scale(0.98); }
+    button.secondary { background: #26324d; color: #e2e8f0; border: 1px solid #354466; }
+    button.secondary:hover { background: #334366; }
+    button.cyan { background: #0891b2; }
+    button.cyan:hover { background: #0e7490; }
+    button.purple { background: #7e22ce; }
+    button.purple:hover { background: #6b21a8; }
+    button.amber { background: #d97706; }
+    button.amber:hover { background: #b45309; }
+    button.sm { padding: 5px 10px; font-size: 12px; border-radius: 6px; }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      background: #1e3a8a;
+      color: #bfdbfe;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .badge.ok { background: rgba(16, 185, 129, 0.16); color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.35); }
+    .badge.err { background: rgba(239, 68, 68, 0.16); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.35); }
+    .badge.warn { background: rgba(245, 158, 11, 0.16); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.35); }
+    .badge.clickable { cursor: pointer; }
+    .badge.clickable:hover { filter: brightness(1.2); }
+
+    /* Recent searches strip */
+    .history-strip {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      align-items: center;
+      margin-top: 10px;
+    }
+    .history-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: #0f172a;
+      border: 1px solid var(--border);
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      color: #cbd5e1;
+      cursor: pointer;
+    }
+    .history-chip:hover { border-color: var(--blue); color: #fff; }
+
+    /* Tables */
+    .table-wrap {
+      overflow-x: auto;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+    }
+    table { width: 100%; border-collapse: collapse; }
+    th, td {
+      padding: 11px 13px;
+      text-align: left;
+      border-bottom: 1px solid #202b47;
+      font-size: 14px;
+    }
+    th {
+      background: var(--surface-2);
+      color: #cbd5e1;
+      font-weight: 600;
+      font-size: 12.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+    tr:last-child td { border-bottom: none; }
+    tr:hover td { background: rgba(59, 130, 246, 0.06); }
+    .link-btn { color: #60a5fa; text-decoration: none; font-weight: 600; }
+    .link-btn:hover { text-decoration: underline; }
+    .artist-link { color: #e2e8f0; cursor: pointer; border-bottom: 1px dashed #475569; }
+    .artist-link:hover { color: #67e8f9; border-bottom-color: #67e8f9; }
+    mark {
+      background: rgba(250, 204, 21, 0.28);
+      color: #fef08a;
+      padding: 0 2px;
+      border-radius: 3px;
+    }
+
+    details summary {
+      cursor: pointer;
+      font-weight: 600;
+      color: #93c5fd;
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    details[open] summary { margin-bottom: 12px; }
+
+    .meta-bar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin: 10px 0;
+      color: var(--muted);
+      font-size: 13.5px;
+    }
+
+    /* Log console */
+    .log-console {
+      background: #070b14;
+      border: 1px solid var(--border);
+      border-radius: 10px;
       padding: 12px;
-      height: 260px;
+      height: 360px;
       overflow-y: auto;
       font-family: "SFMono-Regular", Menlo, Consolas, monospace;
       font-size: 12.5px;
-      line-height: 1.5;
+      line-height: 1.55;
       margin-top: 12px;
     }
-    .log-line { padding: 2px 4px; border-bottom: 1px solid #151c2c; word-break: break-word; }
+    .log-line { padding: 3px 4px; border-bottom: 1px solid #111827; word-break: break-word; }
     .log-time { color: #64748b; margin-right: 8px; }
     .log-lvl { font-weight: 700; padding: 1px 6px; border-radius: 4px; margin-right: 8px; font-size: 11px; }
     .lvl-DEBUG { background: #312e81; color: #c4b5fd; }
     .lvl-INFO { background: #064e3b; color: #6ee7b7; }
     .lvl-WARNING { background: #78350f; color: #fcd34d; }
     .lvl-ERROR { background: #7f1d1d; color: #fca5a5; }
+
+    /* Toast notifications */
+    #toastBox {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      z-index: 100;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .toast {
+      background: #1e293b;
+      color: #f8fafc;
+      border: 1px solid #334155;
+      border-left: 4px solid var(--blue);
+      padding: 10px 14px;
+      border-radius: 8px;
+      font-size: 13px;
+      box-shadow: 0 10px 25px rgba(0, 0, 0, 0.4);
+      animation: fadeIn 0.2s ease;
+    }
+    .toast.ok { border-left-color: var(--emerald); }
+    .toast.err { border-left-color: var(--red); }
   </style>
 </head>
 <body>
-  <div class="container">
-    <h1>Music Catalog — Перегляд та пошук треків (MongoDB + Redis)</h1>
-
-    <div class="panel" style="border: 1px solid #38bdf8; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
-      <div id="healthBadges" style="display: flex; gap: 8px; flex-wrap: wrap; font-size: 13px;">
-        <span class="badge">Перевірка сервісів...</span>
-      </div>
-      <button class="secondary" onclick="loadHealth()">Оновити статус БД</button>
-    </div>
-
-    <div class="flow">
-      <strong>Повний флоу:</strong> UI (Браузер) &rarr; <code>TrackController</code> &rarr; <code>TrackMetadataService</code> &rarr; <strong><code>Redis Cache</code> (HIT)</strong> або <code>TrackMetadataRepository &rarr; MongoDB (track_cards)</code> &rarr; назад на UI
-    </div>
-
-    <div class="panel" style="border: 1px solid #10b981; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
-      <div>
-        <strong>Шар кешування Redis:</strong>
-        <span id="cacheBadge" class="badge" style="background: #065f46; color: #a7f3d0;">Очікування...</span>
-        <span id="cacheLatency" style="margin-left: 8px; color: #34d399; font-weight: bold;"></span>
-        <div id="cacheKeyText" style="font-size: 12px; color: #94a3b8; margin-top: 4px;"></div>
-      </div>
-      <div style="text-align: right;">
-        <div id="redisStatsText" style="font-size: 13px; color: #cbd5e1; margin-bottom: 6px;"></div>
-        <button class="secondary" onclick="clearRedisCache()">Очистити кеш Redis</button>
-      </div>
-    </div>
-
-    <div class="panel" style="border: 1px solid #06b6d4;">
-      <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
-        <h3 style="margin: 0;">Генератор потоку даних (10 – 5000 док/с)</h3>
-        <span id="genStatusBadge" class="badge" style="background: #334155; color: #e2e8f0;">Зупинено</span>
-      </div>
-
-      <div class="row" style="margin-top: 12px; align-items: center;">
-        <label style="font-size: 13px; color: #cbd5e1;">Швидкість (док/с):</label>
-        <input id="genRateSlider" type="range" min="10" max="5000" step="10" value="50"
-               style="width: 220px; padding: 0;"
-               oninput="syncGenRate(this.value)" onchange="applyGenRate()" />
-        <input id="genRateInput" type="number" min="10" max="5000" step="10" value="50"
-               style="width: 95px;"
-               onchange="syncGenRate(this.value); applyGenRate();" />
-
-        <button onclick="startGenerator()" style="background: #0891b2;">Старт</button>
-        <button class="secondary" onclick="stopGenerator()">Стоп</button>
-        <button class="secondary" onclick="cleanupGenerator()" title="Видалити тестові записи генератора">Очистити тестові</button>
-      </div>
-
-      <div id="genStatsBar" style="margin-top: 10px; font-size: 13px; color: #67e8f9;">
-        Згенеровано: 0 | Збережено в БД: 0 | Фактична швидкість: 0 док/с | Усього в MongoDB: —
-      </div>
-    </div>
-
-    <div class="panel">
-      <h3>Пошук та фільтрація записів із БД</h3>
-      <div class="row">
-        <input id="qArtist" type="text" placeholder="Виконавець (напр. Queen)" />
-        <input id="qTitle" type="text" placeholder="Назва треку (напр. Love)" />
-        <select id="qGenre">
-          <option value="">Усі жанри (за замовчуванням Rock)</option>
-          <option value="Rock">Rock</option>
-          <option value="Pop">Pop</option>
-          <option value="Hip-Hop">Hip-Hop</option>
-          <option value="Jazz-Hop">Jazz-Hop</option>
-          <option value="Indie">Indie</option>
-          <option value="Electronic">Electronic</option>
-          <option value="Metal">Metal</option>
-          <option value="R&amp;B">R&amp;B</option>
-        </select>
-        <button onclick="loadTracks()">Знайти</button>
-        <button class="secondary" onclick="resetFilters()">Скинути</button>
-      </div>
-    </div>
-
-    <div class="panel">
-      <h3>Додати новий трек у БД (через повний ланцюжок)</h3>
-      <div class="row">
-        <input id="cTitle" type="text" placeholder="Назва треку" required />
-        <input id="cArtist" type="text" placeholder="Виконавець" required />
-        <input id="cAlbum" type="text" placeholder="Альбом" required />
-        <select id="cGenre">
-          <option value="Rock">Rock</option>
-          <option value="Pop">Pop</option>
-          <option value="Hip-Hop">Hip-Hop</option>
-          <option value="Jazz-Hop">Jazz-Hop</option>
-          <option value="Indie">Indie</option>
-          <option value="Electronic">Electronic</option>
-          <option value="Metal">Metal</option>
-          <option value="R&amp;B">R&amp;B</option>
-        </select>
-        <input id="cYear" type="number" value="2024" min="1900" max="2030" style="width: 90px;" />
-        <input id="cDuration" type="number" value="215" min="10" max="3600" style="width: 95px;" />
-        <button onclick="createTrack()">Зберегти в БД</button>
-      </div>
-    </div>
-
-    <div class="meta-bar">
-      <span id="statusText">Завантаження...</span>
-      <span id="totalText"></span>
-    </div>
-
-    <table>
-      <thead>
-        <tr>
-          <th>Виконавець</th>
-          <th>Назва треку</th>
-          <th>Альбом</th>
-          <th>Жанр</th>
-          <th>Рік</th>
-          <th>Тривалість</th>
-          <th>Посилання</th>
-        </tr>
-      </thead>
-      <tbody id="tracksBody"></tbody>
-    </table>
-
-    <div class="panel" style="margin-top: 24px; border: 1px solid #3b82f6;">
-      <h3>MapReduce збір та агрегація даних із 3 шардів (Scatter-Gather)</h3>
-      <p style="font-size: 13px; color: #94a3b8; margin-top: 0;">
-        Паралельний <strong>Map</strong> на <code>shard_0</code>, <code>shard_1</code>, <code>shard_2</code> &rarr; <strong>Reduce</strong> згортка за жанрами та об'єднання знайдених треків.
-      </p>
-      <div class="row">
-        <input id="mrQuery" type="text" placeholder="Ключове слово (напр. Love або порожньо)" />
-        <input id="mrMinYear" type="number" value="1990" min="1900" max="2030" style="width: 95px;" />
-        <input id="mrMaxYear" type="number" value="2024" min="1900" max="2030" style="width: 95px;" />
-        <button onclick="runMapReduce()">Запустити MapReduce по шардах</button>
-      </div>
-
-      <div id="mrSummary" style="margin-top: 12px; font-size: 14px; color: #93c5fd;"></div>
-
-      <table style="margin-top: 12px;">
-        <thead>
-          <tr>
-            <th>Жанр (Reduce Key)</th>
-            <th>Знайдено треків (Sum)</th>
-            <th>Середня тривалість</th>
-            <th>Опитані шарди (Map Nodes)</th>
-          </tr>
-        </thead>
-        <tbody id="mrGenreBody"></tbody>
-      </table>
-
-      <h4 style="margin-bottom: 8px; color: #cbd5e1;">Зібрані приклади треків із різних шардів:</h4>
-      <table>
-        <thead>
-          <tr>
-            <th>Джерело (Шард)</th>
-            <th>Виконавець</th>
-            <th>Назва треку</th>
-            <th>Жанр</th>
-            <th>Рік</th>
-          </tr>
-        </thead>
-        <tbody id="mrSamplesBody"></tbody>
-      </table>
-    </div>
-
-    <div class="panel" style="margin-top: 24px; border: 1px solid #a855f7;">
-      <h3>Міграція даних на іншу БД або сервер</h3>
-      <p style="font-size: 13px; color: #94a3b8; margin-top: 0;">
-        Перенесення даних із <code>MongoDB (track_cards)</code> у нормалізовану реляційну БД <code>PostgreSQL (artists, albums, tracks)</code> або на інший сервер/БД <code>MongoDB</code>.
-      </p>
-      <div class="row">
-        <select id="migMode">
-          <option value="mongo_to_postgres">MongoDB (NoSQL) &rarr; PostgreSQL (SQL 3NF)</option>
-          <option value="mongo_to_mongo">MongoDB &rarr; Інша БД / сервер MongoDB</option>
-        </select>
-        <input id="migTargetUri" type="text" style="min-width: 310px;" placeholder="URI цільової БД (порожньо = за замовчуванням)" />
-        <input id="migLimit" type="number" value="10000" min="0" max="60000" style="width: 110px;" title="0 = усі 57 650 записів" />
-        <button onclick="runMigration()" style="background: #7e22ce;">Запустити міграцію</button>
-      </div>
-      <div id="migResult" style="margin-top: 12px; font-size: 13px; color: #e9d5ff; white-space: pre-line;"></div>
-    </div>
-
-    <div class="panel" style="margin-top: 24px; border: 1px solid #f59e0b;">
-      <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
-        <h3 style="margin: 0;">Сервісне вікно логів (Real-Time)</h3>
-        <div>
-          <span id="sseStatus" class="badge" style="background: #065f46; color: #a7f3d0;">LIVE (SSE)</span>
-          <span id="logCountText" style="font-size: 12px; color: #94a3b8; margin-left: 8px;"></span>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand-row">
+        <div class="brand">
+          <span class="brand-dot"></span>
+          <div>
+            <h1>Music Catalog — Highload Control Center</h1>
+            <div class="brand-sub">FastAPI • MongoDB Sharding + Replica Set rs0 • Redis Cache • PostgreSQL 3NF ORM</div>
+          </div>
+        </div>
+        <div class="row">
+          <span id="topTotalBadge" class="badge">MongoDB: —</span>
+          <button class="secondary sm" onclick="loadHealth(true)">Оновити статус БД</button>
         </div>
       </div>
 
-      <div class="row" style="margin-top: 12px; align-items: center;">
-        <label style="font-size: 13px; color: #cbd5e1;">Рівень сервера:</label>
-        <select id="serverLogLevel" onchange="changeServerLogLevel()">
-          <option value="DEBUG">DEBUG (усі деталі)</option>
-          <option value="INFO" selected>INFO (стандартний)</option>
-          <option value="WARNING">WARNING (попередження + помилки)</option>
-          <option value="ERROR">ERROR (тільки помилки)</option>
-        </select>
+      <div class="health-row">
+        <div id="healthBadges" class="health-badges">
+          <span class="badge">Перевірка сервісів...</span>
+        </div>
+      </div>
+    </div>
+  </header>
 
-        <input id="logSearchInput" type="text" style="min-width: 220px;" placeholder="Пошук по логах (напр. CACHE HIT)" oninput="loadLogs()" />
-        <select id="logFilterLevel" onchange="loadLogs()">
-          <option value="ALL">Фільтр: усі рівні</option>
-          <option value="DEBUG">Тільки DEBUG</option>
-          <option value="INFO">Тільки INFO</option>
-          <option value="WARNING">Тільки WARNING</option>
-          <option value="ERROR">Тільки ERROR</option>
-        </select>
+  <main class="container">
+    <nav class="tabs">
+      <button class="tab-btn active" onclick="switchTab('catalog', this)">Каталог і пошук</button>
+      <button class="tab-btn" onclick="switchTab('generator', this)">Генератор і Live-графіки</button>
+      <button class="tab-btn" onclick="switchTab('cluster', this)">MapReduce і Міграція</button>
+      <button class="tab-btn" onclick="switchTab('logs', this)">Логи (LIVE SSE)</button>
+    </nav>
 
-        <button onclick="sendTestLogs()" style="background: #d97706;">Тест (D/I/W/E)</button>
-        <button class="secondary" onclick="clearLogs()">Очистити</button>
+    <!-- TAB 1: CATALOG & SEARCH -->
+    <section id="tab-catalog" class="tab-pane active">
+      <div class="kpi-grid">
+        <div class="kpi-card" style="border-top: 3px solid var(--emerald);">
+          <div class="kpi-label">Статус кешу Redis</div>
+          <div style="margin-top: 6px;">
+            <span id="cacheBadge" class="badge ok">Очікування...</span>
+          </div>
+          <div id="cacheKeyText" class="kpi-sub">Нормалізований ключ: —</div>
+        </div>
+
+        <div class="kpi-card" style="border-top: 3px solid var(--cyan);">
+          <div class="kpi-label">Час відповіді (Latency)</div>
+          <div id="cacheLatency" class="kpi-val">— мс</div>
+          <div class="kpi-sub">Ціль SLA: &lt; 100 мс</div>
+        </div>
+
+        <div class="kpi-card" style="border-top: 3px solid var(--blue);">
+          <div class="kpi-label">Статистика Redis</div>
+          <div id="redisHitsVal" class="kpi-val">—</div>
+          <div id="redisStatsText" class="kpi-sub">Ключів: — | Hits: — | Misses: —</div>
+        </div>
+
+        <div class="kpi-card" style="display: flex; flex-direction: column; justify-content: space-between;">
+          <div class="kpi-label">Керування кешем</div>
+          <div class="kpi-sub" style="margin: 6px 0;">TTL = 300 с • Автоінвалідація</div>
+          <button class="secondary sm" onclick="clearRedisCache()">Очистити кеш Redis</button>
+        </div>
       </div>
 
-      <div id="logConsole" class="log-console"></div>
-    </div>
-  </div>
+      <div class="panel">
+        <h3>Пошук та фільтрація (комбінований + Fuzzy Search)</h3>
+        <div class="row">
+          <input id="qArtist" type="text" style="flex: 1; min-width: 180px;" placeholder="Виконавець (напр. Queen або Quenn)" onkeydown="onSearchEnter(event)" />
+          <input id="qTitle" type="text" style="flex: 1; min-width: 180px;" placeholder="Назва треку (напр. Love або lovee)" onkeydown="onSearchEnter(event)" />
+          <select id="qGenre" onchange="loadTracks()">
+            <option value="">Усі жанри (за замовч. Rock)</option>
+            <option value="Rock">Rock</option>
+            <option value="Pop">Pop</option>
+            <option value="Hip-Hop">Hip-Hop</option>
+            <option value="Jazz-Hop">Jazz-Hop</option>
+            <option value="Indie">Indie</option>
+            <option value="Electronic">Electronic</option>
+            <option value="Metal">Metal</option>
+            <option value="R&amp;B">R&amp;B</option>
+          </select>
+          <button onclick="loadTracks()">Знайти</button>
+          <button class="secondary" onclick="resetFilters()">Скинути</button>
+        </div>
+
+        <div id="recentSearches" class="history-strip">
+          <span style="font-size: 12px; color: var(--muted);">Останні запити:</span>
+        </div>
+      </div>
+
+      <div class="panel">
+        <details>
+          <summary>
+            <span>+ Додати новий трек у БД (через повний ланцюжок UI → Controller → Service → MongoDB)</span>
+            <span style="font-size: 12px; color: var(--muted);">Натисніть, щоб розгорнути</span>
+          </summary>
+          <div class="row">
+            <input id="cTitle" type="text" placeholder="Назва треку" />
+            <input id="cArtist" type="text" placeholder="Виконавець" />
+            <input id="cAlbum" type="text" placeholder="Альбом" />
+            <select id="cGenre">
+              <option value="Rock">Rock</option>
+              <option value="Pop">Pop</option>
+              <option value="Hip-Hop">Hip-Hop</option>
+              <option value="Jazz-Hop">Jazz-Hop</option>
+              <option value="Indie">Indie</option>
+              <option value="Electronic">Electronic</option>
+              <option value="Metal">Metal</option>
+              <option value="R&amp;B">R&amp;B</option>
+            </select>
+            <input id="cYear" type="number" value="2024" min="1900" max="2030" style="width: 90px;" />
+            <input id="cDuration" type="number" value="215" min="10" max="3600" style="width: 95px;" />
+            <button onclick="createTrack()">Зберегти в БД</button>
+          </div>
+        </details>
+      </div>
+
+      <div class="meta-bar">
+        <span id="statusText">Завантаження...</span>
+        <span id="totalText"></span>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Виконавець</th>
+              <th>Назва треку</th>
+              <th>Альбом</th>
+              <th>Жанр</th>
+              <th>Рік</th>
+              <th>Тривалість</th>
+              <th>Посилання</th>
+            </tr>
+          </thead>
+          <tbody id="tracksBody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- TAB 2: GENERATOR & LIVE CHARTS -->
+    <section id="tab-generator" class="tab-pane">
+      <div class="panel" style="border-color: rgba(6, 182, 212, 0.5);">
+        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 12px;">
+          <h3 style="margin: 0;">Генератор потоку даних (10 – 5 000 док/с)</h3>
+          <span id="genStatusBadge" class="badge">Зупинено</span>
+        </div>
+
+        <div class="row" style="margin-bottom: 12px;">
+          <label style="font-size: 13px; color: #cbd5e1;">Швидкість (док/с):</label>
+          <input id="genRateSlider" type="range" min="10" max="5000" step="10" value="50"
+                 style="flex: 1; min-width: 200px; max-width: 340px; padding: 0;"
+                 oninput="syncGenRate(this.value)" onchange="applyGenRate()" />
+          <input id="genRateInput" type="number" min="10" max="5000" step="10" value="50"
+                 style="width: 95px;"
+                 onchange="syncGenRate(this.value); applyGenRate();" />
+          <button class="cyan" onclick="startGenerator()">Старт</button>
+          <button class="secondary" onclick="stopGenerator()">Стоп</button>
+          <button class="secondary" onclick="cleanupGenerator()">Очистити тестові</button>
+        </div>
+
+        <div class="row" style="gap: 6px;">
+          <span style="font-size: 12px; color: var(--muted);">Швидкі пресети:</span>
+          <button class="secondary sm" onclick="setPresetRate(50)">50 док/с</button>
+          <button class="secondary sm" onclick="setPresetRate(500)">500 док/с</button>
+          <button class="secondary sm" onclick="setPresetRate(1500)">1 500 док/с</button>
+          <button class="secondary sm" onclick="setPresetRate(5000)">5 000 док/с</button>
+        </div>
+      </div>
+
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">Фактична швидкість</div>
+          <div id="kpiGenActual" class="kpi-val" style="color: #67e8f9;">0 док/с</div>
+          <div id="kpiGenTarget" class="kpi-sub">Ціль: 50 док/с</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Збережено за сесію</div>
+          <div id="kpiGenSaved" class="kpi-val">0</div>
+          <div id="kpiGenErrors" class="kpi-sub">Помилок: 0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Усього в MongoDB</div>
+          <div id="kpiGenTotalDb" class="kpi-val" style="color: #6ee7b7;">—</div>
+          <div class="kpi-sub">Оновлюється щосекунди</div>
+        </div>
+      </div>
+
+      <div class="charts-grid">
+        <div class="panel">
+          <h3>Live-графік запису генератора (док/с)</h3>
+          <div class="chart-box">
+            <canvas id="genChart"></canvas>
+          </div>
+        </div>
+        <div class="panel">
+          <h3>Live-графік затримки пошуку (Latency, мс)</h3>
+          <div class="chart-box">
+            <canvas id="latencyChart"></canvas>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: MAPREDUCE & MIGRATION -->
+    <section id="tab-cluster" class="tab-pane">
+      <div class="panel" style="border-color: rgba(59, 130, 246, 0.5);">
+        <h3>MapReduce збір та агрегація даних із 3 шардів (Scatter-Gather)</h3>
+        <p style="font-size: 13px; color: var(--muted); margin-top: 0;">
+          Паралельний <strong>Map</strong> на <code>shard_0</code>, <code>shard_1</code>, <code>shard_2</code> &rarr; <strong>Reduce</strong> згортка за жанрами.
+        </p>
+        <div class="row">
+          <input id="mrQuery" type="text" style="min-width: 240px;" placeholder="Ключове слово (напр. Love або порожньо)" />
+          <input id="mrMinYear" type="number" value="1990" min="1900" max="2030" style="width: 95px;" />
+          <input id="mrMaxYear" type="number" value="2024" min="1900" max="2030" style="width: 95px;" />
+          <button onclick="runMapReduce()">Запустити MapReduce по шардах</button>
+        </div>
+
+        <div id="mrSummary" style="margin: 12px 0; font-size: 14px; color: #93c5fd;"></div>
+
+        <div class="table-wrap" style="margin-bottom: 16px;">
+          <table>
+            <thead>
+              <tr>
+                <th>Жанр (Reduce Key)</th>
+                <th>Знайдено треків (Sum)</th>
+                <th>Середня тривалість</th>
+                <th>Опитані шарди (Map Nodes)</th>
+              </tr>
+            </thead>
+            <tbody id="mrGenreBody"></tbody>
+          </table>
+        </div>
+
+        <h4 style="margin: 0 0 10px 0; color: #cbd5e1;">Зібрані приклади треків із різних шардів:</h4>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Джерело (Шард)</th>
+                <th>Виконавець</th>
+                <th>Назва треку</th>
+                <th>Жанр</th>
+                <th>Рік</th>
+              </tr>
+            </thead>
+            <tbody id="mrSamplesBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="panel" style="border-color: rgba(168, 85, 247, 0.5);">
+        <h3>Міграція даних на іншу БД або сервер</h3>
+        <p style="font-size: 13px; color: var(--muted); margin-top: 0;">
+          Перенесення з <code>MongoDB (track_cards)</code> у нормалізовану реляційну БД <code>PostgreSQL (3NF)</code> або на інший сервер <code>MongoDB</code>.
+        </p>
+        <div class="row">
+          <select id="migMode">
+            <option value="mongo_to_postgres">MongoDB (NoSQL) &rarr; PostgreSQL (SQL 3NF)</option>
+            <option value="mongo_to_mongo">MongoDB &rarr; Інша БД / сервер MongoDB</option>
+          </select>
+          <input id="migTargetUri" type="text" style="flex: 1; min-width: 260px;" placeholder="URI цільової БД (порожньо = за замовчуванням)" />
+          <input id="migLimit" type="number" value="10000" min="0" max="60000" style="width: 110px;" title="0 = усі записи" />
+          <button class="purple" onclick="runMigration()">Запустити міграцію</button>
+        </div>
+        <div id="migResult" style="margin-top: 12px; font-size: 13.5px; color: #e9d5ff; white-space: pre-line;"></div>
+      </div>
+    </section>
+
+    <!-- TAB 4: REAL-TIME LOGS (SSE) -->
+    <section id="tab-logs" class="tab-pane">
+      <div class="panel" style="border-color: rgba(245, 158, 11, 0.5);">
+        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 12px;">
+          <h3 style="margin: 0;">Сервісне вікно логів (Real-Time)</h3>
+          <div>
+            <span id="sseStatus" class="badge ok">LIVE (SSE)</span>
+            <span id="logCountText" style="font-size: 12px; color: var(--muted); margin-left: 8px;"></span>
+          </div>
+        </div>
+
+        <div class="row">
+          <label style="font-size: 13px; color: #cbd5e1;">Рівень сервера:</label>
+          <select id="serverLogLevel" onchange="changeServerLogLevel()">
+            <option value="DEBUG">DEBUG (усі деталі)</option>
+            <option value="INFO" selected>INFO (стандартний)</option>
+            <option value="WARNING">WARNING (попередження + помилки)</option>
+            <option value="ERROR">ERROR (тільки помилки)</option>
+          </select>
+
+          <input id="logSearchInput" type="text" style="flex: 1; min-width: 200px;" placeholder="Пошук по логах (напр. CACHE HIT)" oninput="loadLogs()" />
+          <select id="logFilterLevel" onchange="loadLogs()">
+            <option value="ALL">Фільтр: усі рівні</option>
+            <option value="DEBUG">Тільки DEBUG</option>
+            <option value="INFO">Тільки INFO</option>
+            <option value="WARNING">Тільки WARNING</option>
+            <option value="ERROR">Тільки ERROR</option>
+          </select>
+
+          <button class="amber" onclick="sendTestLogs()">Тест (D/I/W/E)</button>
+          <button class="secondary" onclick="clearLogs()">Очистити</button>
+        </div>
+
+        <div id="logConsole" class="log-console"></div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toastBox"></div>
 
   <script>
+    const searchHistory = [];
+    let genChart = null;
+    let latencyChart = null;
+
+    function showToast(msg, type = "info") {
+      const box = document.getElementById("toastBox");
+      const el = document.createElement("div");
+      el.className = `toast ${type}`;
+      el.textContent = msg;
+      box.appendChild(el);
+      setTimeout(() => el.remove(), 3200);
+    }
+
+    function switchTab(name, btn) {
+      document.querySelectorAll(".tab-pane").forEach(p => p.classList.remove("active"));
+      document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
+      document.getElementById("tab-" + name).classList.add("active");
+      if (btn) btn.classList.add("active");
+      if (name === "generator") {
+        if (genChart) genChart.resize();
+        if (latencyChart) latencyChart.resize();
+      }
+    }
+
+    function escapeHtml(str) {
+      return String(str).replace(/[&<>"']/g, s => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      }[s]));
+    }
+
+    function highlightText(text, query) {
+      const safe = escapeHtml(text);
+      const q = (query || "").trim();
+      if (!q) return safe;
+      const escapedQ = q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      try {
+        return safe.replace(new RegExp(`(${escapedQ})`, "gi"), "<mark>$1</mark>");
+      } catch (e) {
+        return safe;
+      }
+    }
+
+    function initCharts() {
+      if (typeof Chart === "undefined") return;
+      const commonGrid = { color: "rgba(148, 163, 184, 0.14)" };
+      const commonTick = { color: "#94a3b8", font: { size: 11 } };
+
+      genChart = new Chart(document.getElementById("genChart"), {
+        type: "line",
+        data: {
+          labels: [],
+          datasets: [
+            {
+              label: "Фактична (док/с)",
+              data: [],
+              borderColor: "#06b6d4",
+              backgroundColor: "rgba(6, 182, 212, 0.18)",
+              fill: true,
+              tension: 0.3,
+              pointRadius: 2
+            },
+            {
+              label: "Цільова (док/с)",
+              data: [],
+              borderColor: "#94a3b8",
+              borderDash: [5, 5],
+              fill: false,
+              tension: 0.1,
+              pointRadius: 0
+            }
+          ]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          animation: false,
+          plugins: { legend: { labels: { color: "#cbd5e1", font: { size: 11 } } } },
+          scales: {
+            x: { ticks: commonTick, grid: commonGrid },
+            y: { beginAtZero: true, ticks: commonTick, grid: commonGrid }
+          }
+        }
+      });
+
+      latencyChart = new Chart(document.getElementById("latencyChart"), {
+        type: "bar",
+        data: {
+          labels: [],
+          datasets: [
+            {
+              label: "Затримка (мс): зелений = Redis HIT, помаранчевий = MongoDB",
+              data: [],
+              backgroundColor: [],
+              borderRadius: 5
+            }
+          ]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          animation: false,
+          plugins: { legend: { labels: { color: "#cbd5e1", font: { size: 11 } } } },
+          scales: {
+            x: { ticks: commonTick, grid: commonGrid },
+            y: { beginAtZero: true, ticks: commonTick, grid: commonGrid }
+          }
+        }
+      });
+    }
+
+    function pushGenPoint(actual, target) {
+      if (!genChart) return;
+      const t = new Date().toLocaleTimeString("uk-UA");
+      genChart.data.labels.push(t);
+      genChart.data.datasets[0].data.push(actual);
+      genChart.data.datasets[1].data.push(target);
+      if (genChart.data.labels.length > 25) {
+        genChart.data.labels.shift();
+        genChart.data.datasets[0].data.shift();
+        genChart.data.datasets[1].data.shift();
+      }
+      genChart.update("none");
+    }
+
+    function pushLatencyPoint(label, ms, isHit) {
+      if (!latencyChart) return;
+      latencyChart.data.labels.push(label);
+      latencyChart.data.datasets[0].data.push(ms);
+      latencyChart.data.datasets[0].backgroundColor.push(isHit ? "#10b981" : "#f59e0b");
+      if (latencyChart.data.labels.length > 14) {
+        latencyChart.data.labels.shift();
+        latencyChart.data.datasets[0].data.shift();
+        latencyChart.data.datasets[0].backgroundColor.shift();
+      }
+      latencyChart.update("none");
+    }
+
+    function recordSearchHistory(artist, title, genre, count, isHit) {
+      const label = [artist, title, genre].filter(Boolean).join(" • ") || "Rock (default)";
+      const entry = { artist, title, genre, label, count, isHit };
+      searchHistory.unshift(entry);
+      if (searchHistory.length > 8) searchHistory.pop();
+
+      const box = document.getElementById("recentSearches");
+      box.innerHTML = `<span style="font-size: 12px; color: var(--muted);">Останні запити:</span>` +
+        searchHistory.map((h, idx) => {
+          const stClass = h.count > 0 ? "ok" : "warn";
+          const stText = h.count > 0 ? `Знайдено: ${h.count}` : "Пусто";
+          return `<span class="history-chip" onclick="replaySearch(${idx})">
+            <span>${escapeHtml(h.label)}</span>
+            <span class="badge ${stClass}" style="padding:1px 6px; font-size:11px;">${stText}</span>
+          </span>`;
+        }).join("");
+    }
+
+    function replaySearch(idx) {
+      const h = searchHistory[idx];
+      if (!h) return;
+      document.getElementById("qArtist").value = h.artist || "";
+      document.getElementById("qTitle").value = h.title || "";
+      document.getElementById("qGenre").value = h.genre || "";
+      loadTracks();
+    }
+
+    function filterByArtist(name) {
+      document.getElementById("qArtist").value = name;
+      document.getElementById("qTitle").value = "";
+      loadTracks();
+    }
+
+    function filterByGenre(genre) {
+      document.getElementById("qGenre").value = genre;
+      loadTracks();
+    }
+
+    function onSearchEnter(e) {
+      if (e.key === "Enter") loadTracks();
+    }
+
     function syncGenRate(val) {
       document.getElementById("genRateSlider").value = val;
       document.getElementById("genRateInput").value = val;
     }
 
+    function setPresetRate(val) {
+      syncGenRate(val);
+      applyGenRate();
+    }
+
     function renderGenStats(s) {
       const badge = document.getElementById("genStatusBadge");
       badge.textContent = s.running ? `ПРАЦЮЄ (${s.actual_rate} док/с)` : "Зупинено";
-      badge.style.background = s.running ? "#065f46" : "#334155";
-      badge.style.color = s.running ? "#a7f3d0" : "#e2e8f0";
-      document.getElementById("genStatsBar").textContent =
-        `Згенеровано: ${s.total_generated} | Збережено в БД: ${s.total_saved} | ` +
-        `Ціль: ${s.target_rate} док/с | Фактична: ${s.actual_rate} док/с | Усього в MongoDB: ${s.total_in_db}`;
+      badge.className = s.running ? "badge ok" : "badge";
+
+      document.getElementById("kpiGenActual").textContent = `${s.actual_rate} док/с`;
+      document.getElementById("kpiGenTarget").textContent = `Ціль: ${s.target_rate} док/с`;
+      document.getElementById("kpiGenSaved").textContent = s.total_saved.toLocaleString("uk-UA");
+      document.getElementById("kpiGenErrors").textContent = `Помилок: ${s.errors}`;
       if (s.total_in_db >= 0) {
-        document.getElementById("totalText").textContent = `Усього документів у MongoDB: ${s.total_in_db}`;
+        const formatted = s.total_in_db.toLocaleString("uk-UA");
+        document.getElementById("kpiGenTotalDb").textContent = formatted;
+        document.getElementById("totalText").textContent = `Усього документів у MongoDB: ${formatted}`;
+        document.getElementById("topTotalBadge").textContent = `MongoDB: ${formatted} треків`;
       }
+      pushGenPoint(s.running ? s.actual_rate : 0, s.running ? s.target_rate : 0);
     }
 
     async function loadGeneratorStats() {
@@ -836,12 +1444,14 @@ HTML_PAGE = """
         body: JSON.stringify({ rate })
       });
       renderGenStats(await res.json());
+      showToast(`Генератор запущено (${rate} док/с)`, "ok");
     }
 
     async function stopGenerator() {
       const res = await fetch("/api/generator/stop", { method: "POST" });
       renderGenStats(await res.json());
       loadHealth();
+      showToast("Генератор зупинено");
     }
 
     async function applyGenRate() {
@@ -859,9 +1469,10 @@ HTML_PAGE = """
       const data = await res.json();
       renderGenStats(data.stats);
       loadHealth();
+      showToast(`Видалено синтетичних записів: ${data.deleted}`, "ok");
     }
 
-    async function loadHealth() {
+    async function loadHealth(notify = false) {
       try {
         const res = await fetch("/api/health");
         const h = await res.json();
@@ -874,10 +1485,10 @@ HTML_PAGE = """
         const box = document.getElementById("healthBadges");
         box.innerHTML = Object.entries(labels).map(([k, title]) => {
           const item = h[k] || { ok: false, detail: "N/A" };
-          const bg = item.ok ? "#065f46" : "#7f1d1d";
-          const fg = item.ok ? "#a7f3d0" : "#fecaca";
-          return `<span class="badge" style="background:${bg}; color:${fg}; padding:4px 10px;">${title}: ${escapeHtml(item.detail)}</span>`;
+          const cls = item.ok ? "ok" : "err";
+          return `<span class="badge ${cls}">${title}: ${escapeHtml(item.detail)}</span>`;
         }).join("");
+        if (notify) showToast("Статус усіх баз даних оновлено", "ok");
       } catch (e) {}
     }
 
@@ -894,30 +1505,45 @@ HTML_PAGE = """
       const res = await fetch("/api/tracks?" + params.toString());
       if (!res.ok) {
         document.getElementById("statusText").textContent = `Помилка сервера (${res.status})`;
+        showToast("Помилка виконання пошуку", "err");
         return;
       }
       const data = await res.json();
+      const isHit = (data.cache_status || "").includes("HIT");
 
       const badge = document.getElementById("cacheBadge");
       badge.textContent = data.cache_status || "N/A";
-      badge.style.background = (data.cache_status || "").includes("HIT") ? "#065f46" : "#92400e";
-      badge.style.color = (data.cache_status || "").includes("HIT") ? "#a7f3d0" : "#fde68a";
-      document.getElementById("cacheLatency").textContent = `Час відповіді: ${data.latency_ms} мс`;
-      document.getElementById("cacheKeyText").textContent = `Нормалізований ключ кешу: ${data.cache_key}`;
+      badge.className = isHit ? "badge ok" : "badge warn";
+      document.getElementById("cacheLatency").textContent = `${data.latency_ms} мс`;
+      document.getElementById("cacheLatency").style.color = data.latency_ms < 100 ? "#6ee7b7" : "#fcd34d";
+      document.getElementById("cacheKeyText").textContent = `Ключ: ${data.cache_key}`;
+
       if (data.redis_stats && data.redis_stats.connected) {
+        const hits = data.redis_stats.keyspace_hits || 0;
+        const misses = data.redis_stats.keyspace_misses || 0;
+        const ratio = hits + misses > 0 ? Math.round((hits / (hits + misses)) * 100) : 0;
+        document.getElementById("redisHitsVal").textContent = `${ratio}% HIT`;
         document.getElementById("redisStatsText").textContent =
-          `Ключів у кеші: ${data.redis_stats.cached_queries} | Hits: ${data.redis_stats.keyspace_hits} | Misses: ${data.redis_stats.keyspace_misses}`;
+          `Ключів: ${data.redis_stats.cached_queries} | Hits: ${hits} | Misses: ${misses}`;
+      } else {
+        document.getElementById("redisHitsVal").textContent = "OFFLINE";
       }
 
       document.getElementById("statusText").textContent = `Режим: ${data.query_mode} | Показано: ${data.count}`;
-      document.getElementById("totalText").textContent = `Усього документів у MongoDB: ${data.total_in_db}`;
+      document.getElementById("totalText").textContent = `Усього документів у MongoDB: ${data.total_in_db.toLocaleString("uk-UA")}`;
+      document.getElementById("topTotalBadge").textContent = `MongoDB: ${data.total_in_db.toLocaleString("uk-UA")} треків`;
+
+      const shortLbl = ([artist, title, genre].filter(Boolean).join("/") || "Rock").slice(0, 14);
+      pushLatencyPoint(shortLbl, data.latency_ms, isHit);
+      recordSearchHistory(artist, title, genre, data.count, isHit);
 
       const tbody = document.getElementById("tracksBody");
       tbody.innerHTML = "";
       if (!data.items.length) {
-        tbody.innerHTML = `<tr><td colspan="7">Записів не знайдено</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="7" style="text-align:center; color: var(--muted); padding: 24px;">Записів не знайдено</td></tr>`;
         return;
       }
+
       for (const item of data.items) {
         const rawLink = (item.source_link || "").trim();
         let linkHtml = `<span style="color:#64748b;">—</span>`;
@@ -925,15 +1551,17 @@ HTML_PAGE = """
           const href = rawLink.startsWith("http")
             ? rawLink
             : `https://www.lyricsfreak.com${rawLink.startsWith("/") ? "" : "/"}${rawLink}`;
-          linkHtml = `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer" style="color:#60a5fa; text-decoration:none;">Відкрити ↗</a>`;
+          linkHtml = `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer" class="link-btn">Відкрити ↗</a>`;
         }
 
         const tr = document.createElement("tr");
+        const safeArtistAttr = escapeHtml(item.artist_name).replace(/'/g, "\\'");
+        const safeGenreAttr = escapeHtml(item.genre).replace(/'/g, "\\'");
         tr.innerHTML = `
-          <td>${escapeHtml(item.artist_name)}</td>
-          <td><strong>${escapeHtml(item.title)}</strong></td>
-          <td>${escapeHtml(item.album_title)}</td>
-          <td><span class="badge">${escapeHtml(item.genre)}</span></td>
+          <td><span class="artist-link" onclick="filterByArtist('${safeArtistAttr}')">${highlightText(item.artist_name, artist)}</span></td>
+          <td><strong>${highlightText(item.title, title)}</strong></td>
+          <td style="color: #cbd5e1;">${escapeHtml(item.album_title)}</td>
+          <td><span class="badge clickable" onclick="filterByGenre('${safeGenreAttr}')">${escapeHtml(item.genre)}</span></td>
           <td>${item.release_year}</td>
           <td>${item.duration_sec} с</td>
           <td>${linkHtml}</td>
@@ -943,15 +1571,15 @@ HTML_PAGE = """
     }
 
     async function createTrack() {
-      const title = document.getElementById("cTitle").value;
-      const artist_name = document.getElementById("cArtist").value;
-      const album_title = document.getElementById("cAlbum").value;
+      const title = document.getElementById("cTitle").value.trim();
+      const artist_name = document.getElementById("cArtist").value.trim();
+      const album_title = document.getElementById("cAlbum").value.trim();
       const genre = document.getElementById("cGenre").value;
       const release_year = parseInt(document.getElementById("cYear").value || "2024", 10);
       const duration_sec = parseInt(document.getElementById("cDuration").value || "210", 10);
 
       if (!title || !artist_name || !album_title) {
-        alert("Заповніть назву треку, виконавця та альбом.");
+        showToast("Заповніть назву треку, виконавця та альбом", "err");
         return;
       }
 
@@ -966,15 +1594,18 @@ HTML_PAGE = """
         document.getElementById("cArtist").value = "";
         document.getElementById("cAlbum").value = "";
         document.getElementById("qArtist").value = artist_name;
+        showToast(`Трек «${artist_name} — ${title}» збережено у MongoDB`, "ok");
         await loadTracks();
         await loadHealth();
       } else {
-        alert("Помилка при збереженні запису");
+        showToast("Помилка при збереженні запису", "err");
       }
     }
 
     async function clearRedisCache() {
-      await fetch("/api/cache/clear", { method: "POST" });
+      const res = await fetch("/api/cache/clear", { method: "POST" });
+      const data = await res.json();
+      showToast(`Кеш Redis очищено (видалено ключів: ${data.deleted_keys})`, "ok");
       await loadTracks();
     }
 
@@ -983,12 +1614,6 @@ HTML_PAGE = """
       document.getElementById("qTitle").value = "";
       document.getElementById("qGenre").value = "";
       loadTracks();
-    }
-
-    function escapeHtml(str) {
-      return String(str).replace(/[&<>"']/g, s => ({
-        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
-      }[s]));
     }
 
     async function runMapReduce() {
@@ -1049,6 +1674,7 @@ HTML_PAGE = """
       const data = await res.json();
       if (!res.ok) {
         document.getElementById("migResult").textContent = "Помилка: " + (data.detail || "невідома помилка");
+        showToast("Помилка міграції", "err");
         return;
       }
       let extra = "";
@@ -1061,6 +1687,7 @@ HTML_PAGE = """
         `Призначення: ${data.target}\n` +
         `Перенесено та підтверджено записів: ${data.verified_target_records} за ${data.elapsed_sec} с` + extra;
       loadHealth();
+      showToast(`Міграція завершена (${data.verified_target_records} зап.)`, "ok");
     }
 
     function renderLogLine(entry) {
@@ -1110,6 +1737,7 @@ HTML_PAGE = """
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ level })
       });
+      showToast(`Рівень логування сервера: ${level}`);
     }
 
     async function sendTestLogs() {
@@ -1119,6 +1747,7 @@ HTML_PAGE = """
     async function clearLogs() {
       await fetch("/api/logs/clear", { method: "POST" });
       await loadLogs();
+      showToast("Буфер логів очищено");
     }
 
     function connectLogStream() {
@@ -1127,13 +1756,11 @@ HTML_PAGE = """
 
       es.onopen = () => {
         badge.textContent = "LIVE (SSE)";
-        badge.style.background = "#065f46";
-        badge.style.color = "#a7f3d0";
+        badge.className = "badge ok";
       };
       es.onerror = () => {
         badge.textContent = "Перепідключення...";
-        badge.style.background = "#92400e";
-        badge.style.color = "#fde68a";
+        badge.className = "badge warn";
       };
       es.onmessage = (event) => {
         const entry = JSON.parse(event.data);
@@ -1144,6 +1771,7 @@ HTML_PAGE = """
       };
     }
 
+    initCharts();
     loadGeneratorStats();
     setInterval(loadGeneratorStats, 1000);
     loadHealth();
