@@ -1,21 +1,6 @@
 version: '3.8'
 
 services:
-  app:
-    build: .
-    container_name: music_app_container
-    depends_on:
-      - db
-      - mongo
-    volumes:
-      - ./logs:/app/logs
-    environment:
-      - DB_HOST=db
-      - DB_USER=postgres
-      - DB_PASSWORD=postgres
-      - DB_NAME=music_db
-      - MONGO_URI=mongodb://mongo:27017/
-
   db:
     image: postgres:15-alpine
     container_name: music_db_postgres
@@ -25,7 +10,6 @@ services:
       - POSTGRES_DB=music_db
     ports:
       - "5433:5432"
-
 
   redis:
     image: redis:7-alpine
@@ -42,6 +26,32 @@ services:
     volumes:
       - mongo_data:/data/db
 
+  mongo_shard_0:
+    image: mongo:7
+    container_name: mongo_shard_0
+    ports:
+      - "27021:27017"
+    volumes:
+      - shard0_data:/data/db
+
+  mongo_shard_1:
+    image: mongo:7
+    container_name: mongo_shard_1
+    ports:
+      - "27022:27017"
+    volumes:
+      - shard1_data:/data/db
+
+  mongo_shard_2:
+    image: mongo:7
+    container_name: mongo_shard_2
+    ports:
+      - "27023:27017"
+    volumes:
+      - shard2_data:/data/db
+
 volumes:
   mongo_data:
-
+  shard0_data:
+  shard1_data:
+  shard2_data:

@@ -72,7 +72,7 @@ class TrackMetadataRepository(ITrackMetadataRepository):
             album_id=UUID(album["id"]) if album.get("id") else None,
         )
 
-    # --- ЗАПИТИ НА ЗАПИС ---
+    #  ЗАПИТИ НА ЗАПИС
 
     def create(self, dto: TrackMetadataDTO) -> UUID:
         doc = self._to_document(dto)
@@ -86,11 +86,13 @@ class TrackMetadataRepository(ITrackMetadataRepository):
         result = self.collection.insert_many(docs, ordered=False)
         return len(result.inserted_ids)
 
-    # --- ЗАПИТИ НА ПОШУК ТА ЧИТАННЯ ---
+    # ЗАПИТИ НА ПОШУК ТА ЧИТАННЯ
 
     def get_by_id(self, track_id: UUID) -> Optional[TrackMetadataDTO]:
         doc = self.collection.find_one({"_id": str(track_id)})
-        return self._to_dto(doc) if doc else None
+        if not doc:
+            return None
+        return self._to_dto(dict(doc))
 
     def find_by_artist(self, artist_name: str, limit: int = 10) -> List[TrackMetadataDTO]:
         cursor = self.collection.find(
@@ -118,7 +120,7 @@ class TrackMetadataRepository(ITrackMetadataRepository):
     def count_tracks(self) -> int:
         return self.collection.count_documents({})
 
-    # --- ОНОВЛЕННЯ ТА ВИДАЛЕННЯ ---
+    # ОНОВЛЕННЯ ТА ВИДАЛЕННЯ
 
     def update(self, track_id: UUID, dto: TrackMetadataDTO) -> bool:
         doc = self._to_document(dto)
@@ -146,14 +148,17 @@ class TrackLyricsRepository(ITrackLyricsRepository):
     def delete(self, track_id: UUID) -> bool:
         pass
 
-import hashlib
-
 
 class ShardedTrackMetadataRepository:
     """
-    Шардований адаптер поверх MongoDB для порівняння запису на 1 шарду та на 3+ шардів.
-    Кожен шардується у власну колекцію/базу (або окремий вузол/кластер).
+    Шардований адаптер поверх 3 незалежних вузлів MongoDB (порти 27021, 27022, 27023).
     """
+
+    DEFAULT_SHARD_URIS = [
+        "mongodb://localhost:27021/",
+        "mongodb://localhost:27022/",
+        "mongodb://localhost:27023/",
+    ]
 
     def __init__(
         self,
@@ -164,18 +169,34 @@ class ShardedTrackMetadataRepository:
         if num_shards < 1:
             raise ValueError("num_shards має бути >= 1")
         self.num_shards = num_shards
-        uri = mongo_uri or os.getenv("MONGO_URI", "mongodb://localhost:27017/")
-        self.client = MongoClient(uri)
-        self.db = self.client[db_name]
+        self.db_name = db_name
+        self.main_client = MongoClient(
+            mongo_uri or os.getenv("MONGO_URI", "mongodb://localhost:27017/"),
+            serverSelectionTimeoutMS=1500,
+        )
 
-        # Створюємо окрему колекцію-шард для кожного шарду (shard_0, shard_1, ...)
-        self.shards = [self.db[f"track_cards_shard_{i}"] for i in range(num_shards)]
-        for col in self.shards:
-            col.create_index([("artist.id", ASCENDING)])
-            col.create_index([("artist.name", ASCENDING)])
+        # Підключення до окремих контейнерів-шардів
+        self.shard_clients: List[MongoClient] = []
+        self.shards = []
+        for i in range(num_shards):
+            if mongo_uri is not None:
+                uri = mongo_uri
+            else:
+                uri = os.getenv(
+                    f"MONGO_SHARD_{i}_URI",
+                    self.DEFAULT_SHARD_URIS[i] if i < len(self.DEFAULT_SHARD_URIS) else "mongodb://localhost:27017/",
+                )
+            cli = MongoClient(uri, serverSelectionTimeoutMS=1500, socketTimeoutMS=2500)
+            self.shard_clients.append(cli)
+            col = cli[db_name][f"track_cards_shard_{i}"]
+            self.shards.append(col)
+            try:
+                col.create_index([("artist.id", ASCENDING)])
+                col.create_index([("artist.name", ASCENDING)])
+            except Exception:
+                pass
 
     def get_shard_index(self, artist_id: Optional[UUID], artist_name: str) -> int:
-        """Визначає номер шарду за ключем шардінгу (artist_id або ім'я артиста)."""
         if self.num_shards == 1:
             return 0
         key_str = str(artist_id) if artist_id else artist_name
@@ -189,17 +210,12 @@ class ShardedTrackMetadataRepository:
         return shard_idx
 
     def bulk_insert_sharded(self, dtos: List[TrackMetadataDTO], batch_size: int = 1000) -> dict:
-        """
-        Розподіляє DTO по шардах і записує батчами.
-        Повертає кількість записаних документів по кожному шарду.
-        """
         buckets: List[List[dict]] = [[] for _ in range(self.num_shards)]
         per_shard_counts = [0] * self.num_shards
 
         for dto in dtos:
             idx = self.get_shard_index(dto.artist_id, dto.artist_name)
             buckets[idx].append(TrackMetadataRepository._to_document(dto))
-
             if len(buckets[idx]) >= batch_size:
                 res = self.shards[idx].insert_many(buckets[idx], ordered=False)
                 per_shard_counts[idx] += len(res.inserted_ids)
@@ -214,15 +230,22 @@ class ShardedTrackMetadataRepository:
 
     def clear_all_shards(self) -> None:
         for col in self.shards:
-            col.delete_many({})
+            try:
+                col.delete_many({})
+            except Exception:
+                pass
 
     def ensure_seeded_from_main(self, limit: int = 20000) -> int:
-        """Якщо шарди порожні, наповнює їх із основної колекції track_cards."""
-        total = sum(col.count_documents({}) for col in self.shards)
+        total = 0
+        for col in self.shards:
+            try:
+                total += col.count_documents({})
+            except Exception:
+                pass
         if total > 0:
             return total
 
-        main_col = self.client["music_catalog"]["track_cards"]
+        main_col = self.main_client["music_catalog"]["track_cards"]
         cursor = main_col.find({}).limit(limit)
         buckets: List[List[dict]] = [[] for _ in range(self.num_shards)]
         inserted = 0
@@ -235,74 +258,66 @@ class ShardedTrackMetadataRepository:
             idx = self.get_shard_index(artist_uuid, artist_name)
             buckets[idx].append(doc)
             if len(buckets[idx]) >= 1000:
-                self.shards[idx].insert_many(buckets[idx], ordered=False)
-                inserted += len(buckets[idx])
+                try:
+                    self.shards[idx].insert_many(buckets[idx], ordered=False)
+                    inserted += len(buckets[idx])
+                except Exception:
+                    pass
                 buckets[idx].clear()
 
         for idx, docs in enumerate(buckets):
             if docs:
-                self.shards[idx].insert_many(docs, ordered=False)
-                inserted += len(docs)
+                try:
+                    self.shards[idx].insert_many(docs, ordered=False)
+                    inserted += len(docs)
+                except Exception:
+                    pass
         return inserted
 
     def map_reduce_query(self, query_text: str = "", min_year: int = 1975, max_year: int = 2024) -> dict:
-        """
-        Виконує один розподілений запит по всіх шардах за патерном MapReduce (Scatter-Gather):
-        - MAP: паралельний пошук і локальна агрегація на кожному шарді
-        - REDUCE: об'єднання часткових результатів з усіх шардів у єдиний звіт
-        """
         self.ensure_seeded_from_main(limit=20000)
         q = query_text.strip()
 
         def map_worker(shard_idx: int) -> dict:
             col = self.shards[shard_idx]
-            mongo_filter: dict = {
-                "album.release_year": {"$gte": min_year, "$lte": max_year}
-            }
+            mongo_filter: dict = {"album.release_year": {"$gte": min_year, "$lte": max_year}}
             if q:
                 mongo_filter["$or"] = [
                     {"title": {"$regex": q, "$options": "i"}},
                     {"artist.name": {"$regex": q, "$options": "i"}},
                 ]
-
-            # 1. Локальна агрегація на шарді (Map-фаза)
-            pipeline = [
-                {"$match": mongo_filter},
-                {
-                    "$group": {
-                        "_id": "$artist.genre",
-                        "count": {"$sum": 1},
-                        "total_duration": {"$sum": "$duration_sec"},
+            try:
+                pipeline = [
+                    {"$match": mongo_filter},
+                    {
+                        "$group": {
+                            "_id": "$artist.genre",
+                            "count": {"$sum": 1},
+                            "total_duration": {"$sum": "$duration_sec"},
+                        }
+                    },
+                ]
+                genre_stats = list(col.aggregate(pipeline))
+                sample_docs = list(col.find(mongo_filter).limit(5))
+                samples = [
+                    {
+                        "shard": f"shard_{shard_idx}",
+                        "title": d.get("title", ""),
+                        "artist_name": d.get("artist", {}).get("name", ""),
+                        "genre": d.get("artist", {}).get("genre", ""),
+                        "release_year": d.get("album", {}).get("release_year", 0),
+                        "duration_sec": d.get("duration_sec", 0),
                     }
-                },
-            ]
-            genre_stats = list(col.aggregate(pipeline))
+                    for d in sample_docs
+                ]
+                return {"shard": f"shard_{shard_idx}", "online": True, "genre_stats": genre_stats, "samples": samples}
+            except Exception:
+                # Шарда впала — повертаємо порожній результат без падіння всього пошуку!
+                return {"shard": f"shard_{shard_idx}", "online": False, "genre_stats": [], "samples": []}
 
-            # 2. Вибірка прикладів знайдених документів із цього шарду
-            sample_docs = list(col.find(mongo_filter).limit(5))
-            samples = [
-                {
-                    "shard": f"shard_{shard_idx}",
-                    "title": d.get("title", ""),
-                    "artist_name": d.get("artist", {}).get("name", ""),
-                    "genre": d.get("artist", {}).get("genre", ""),
-                    "release_year": d.get("album", {}).get("release_year", 0),
-                    "duration_sec": d.get("duration_sec", 0),
-                }
-                for d in sample_docs
-            ]
-
-            return {
-                "shard": f"shard_{shard_idx}",
-                "genre_stats": genre_stats,
-                "samples": samples,
-            }
-
-        # Паралельний запуск MAP-задач по всіх шардах
         with ThreadPoolExecutor(max_workers=self.num_shards) as pool:
             map_outputs = list(pool.map(map_worker, range(self.num_shards)))
 
-        # REDUCE-фаза: згортка проміжних пар (genre -> {count, duration, shards})
         reduced_genres: dict = {}
         shard_breakdown: List[dict] = []
         merged_samples: List[dict] = []
@@ -315,7 +330,6 @@ class ShardedTrackMetadataRepository:
                 cnt = item["count"]
                 dur = item["total_duration"]
                 shard_matched += cnt
-
                 if genre not in reduced_genres:
                     reduced_genres[genre] = {
                         "genre": genre,
@@ -327,7 +341,13 @@ class ShardedTrackMetadataRepository:
                 reduced_genres[genre]["total_duration_sec"] += dur
                 reduced_genres[genre]["shards_involved"].add(shard_name)
 
-            shard_breakdown.append({"shard": shard_name, "matched_docs": shard_matched})
+            shard_breakdown.append(
+                {
+                    "shard": shard_name,
+                    "online": part["online"],
+                    "matched_docs": shard_matched,
+                }
+            )
             merged_samples.extend(part["samples"])
 
         final_genres = []
@@ -342,7 +362,6 @@ class ShardedTrackMetadataRepository:
                     "shards": sorted(list(g_data["shards_involved"])),
                 }
             )
-
         final_genres.sort(key=lambda x: x["total_tracks"], reverse=True)
 
         return {
@@ -353,4 +372,4 @@ class ShardedTrackMetadataRepository:
             "shard_breakdown": shard_breakdown,
             "reduced_by_genre": final_genres,
             "sample_tracks": merged_samples[:15],
-        }
+            }
