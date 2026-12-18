@@ -139,4 +139,4 @@ def test_full_controller_flow(track_controller):
 
     search_res = track_controller.search_tracks(artist=marker, limit=5)
     assert search_res["count"] == 1
-    assert search_res["items"][0].id == created.id
+    assert search_res["items"][0]["id"] == created.id

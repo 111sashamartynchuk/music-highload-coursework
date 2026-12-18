@@ -79,7 +79,7 @@ class DatabaseMigrator:
         t0 = time.perf_counter()
         dsn = pg_dsn or os.getenv(
             "POSTGRES_URI",
-            "postgresql://postgres:postgres@localhost:5432/music_catalog",
+            "postgresql://postgres:postgres@localhost:5433/postgres",
         )
         src_client = MongoClient(self.source_uri)
         src_col = src_client[self.source_db_name]["track_cards"]

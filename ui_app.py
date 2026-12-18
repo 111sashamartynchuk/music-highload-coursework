@@ -106,6 +106,13 @@ class TrackController:
     def __init__(self, service: TrackMetadataService):
         self.service = service
 
+    def _get_collection(self):
+        for attr in ("repo", "_repo", "repository", "_repository", "metadata_repo"):
+            repo = getattr(self.service, attr, None)
+            if repo is not None and hasattr(repo, "collection"):
+                return repo.collection
+        return metadata_repo.collection
+
     @staticmethod
     def _dto_to_response(dto: TrackMetadataDTO) -> TrackResponseItem:
         return TrackResponseItem(
@@ -129,25 +136,46 @@ class TrackController:
             return None
 
     def _search_combined_with_ranking(
-        self,
-        artist: Optional[str],
-        title: Optional[str],
-        genre: Optional[str],
-        min_year: Optional[int],
-        max_year: Optional[int],
-        sort_by: str,
-        limit: int,
+            self,
+            artist: Optional[str],
+            title: Optional[str],
+            genre: Optional[str],
+            min_year: Optional[int],
+            max_year: Optional[int],
+            sort_by: str,
+            limit: int,
     ):
         """Комбінований пошук (виконавець + назва + жанр + діапазон років) із сортуванням та Fuzzy."""
+        collection = self._get_collection()
         query: dict = {}
+        and_conditions: list = []
         artist_clean = artist.strip() if artist else ""
         title_clean = title.strip() if title else ""
         genre_clean = genre.strip() if genre else ""
 
         if artist_clean:
-            query["artist.name"] = {"$regex": re.escape(artist_clean), "$options": "i"}
+            artist_words = artist_clean.split()
+            if len(artist_words) > 1:
+                for w in artist_words:
+                    and_conditions.append(
+                        {"artist.name": {"$regex": re.escape(w), "$options": "i"}}
+                    )
+            else:
+                query["artist.name"] = {"$regex": re.escape(artist_clean), "$options": "i"}
+
         if title_clean:
-            query["title"] = {"$regex": re.escape(title_clean), "$options": "i"}
+            title_words = title_clean.split()
+            if len(title_words) > 1:
+                for w in title_words:
+                    and_conditions.append(
+                        {"title": {"$regex": re.escape(w), "$options": "i"}}
+                    )
+            else:
+                query["title"] = {"$regex": re.escape(title_clean), "$options": "i"}
+
+        if and_conditions:
+            query["$and"] = and_conditions
+
         if genre_clean:
             query["artist.genre"] = genre_clean
         if min_year is not None or max_year is not None:
@@ -164,7 +192,7 @@ class TrackController:
         else:
             default_mode = False
 
-        total_matched = metadata_repo.collection.count_documents(query)
+        total_matched = collection.count_documents(query)
 
         mongo_sort = None
         if sort_by == "year_desc":
@@ -177,7 +205,7 @@ class TrackController:
             mongo_sort = [("duration_sec", 1)]
 
         fetch_limit = max(limit * 15, 300) if (title_clean and sort_by == "relevance") else limit
-        cursor = metadata_repo.collection.find(query)
+        cursor = collection.find(query)
         if mongo_sort:
             cursor = cursor.sort(mongo_sort)
         docs = list(cursor.limit(fetch_limit))
@@ -191,14 +219,20 @@ class TrackController:
                 fuzzy_query["album.release_year"] = query["album.release_year"]
 
             if artist_clean:
-                exact_artists = metadata_repo.collection.distinct(
+                artist_words = artist_clean.split()
+                exact_artist_filter = (
+                    {"$and": [{"artist.name": {"$regex": re.escape(w), "$options": "i"}} for w in artist_words]}
+                    if len(artist_words) > 1
+                    else {"artist.name": {"$regex": re.escape(artist_clean), "$options": "i"}}
+                )
+                exact_artists = collection.distinct(
                     "artist.name",
-                    {"artist.name": {"$regex": re.escape(artist_clean), "$options": "i"}},
+                    exact_artist_filter,
                 )
                 if exact_artists:
                     fuzzy_query["artist.name"] = {"$in": exact_artists}
                 else:
-                    all_artists = metadata_repo.collection.distinct("artist.name")
+                    all_artists = collection.distinct("artist.name")
                     a_low = artist_clean.lower()
                     matched_artists = [
                         a for a in all_artists
@@ -210,11 +244,11 @@ class TrackController:
             if title_clean:
                 t_low = title_clean.lower()
                 n = 3 if len(t_low) >= 4 else 2
-                grams = [re.escape(t_low[i : i + n]) for i in range(max(1, len(t_low) - n + 1))]
+                grams = [re.escape(t_low[i: i + n]) for i in range(max(1, len(t_low) - n + 1))]
                 fuzzy_query["title"] = {"$regex": "|".join(set(grams)), "$options": "i"}
 
             if fuzzy_query:
-                docs = list(metadata_repo.collection.find(fuzzy_query).limit(500))
+                docs = list(collection.find(fuzzy_query).limit(500))
                 is_fuzzy = True
                 total_matched = len(docs)
 
@@ -236,11 +270,18 @@ class TrackController:
 
         if title_clean and sort_by == "relevance":
             q = title_clean.lower()
+            q_words = re.findall(r"[a-zа-яіїєґ0-9']+", q)
+            q_sorted = " ".join(sorted(q_words))
             word_re = re.compile(rf"\b{re.escape(q)}\b")
+            multi_word_res = [re.compile(rf"\b{re.escape(w)}\b") for w in q_words]
 
             def best_word_similarity(text: str) -> float:
                 words = re.findall(r"[a-zа-яіїєґ0-9']+", text)
                 best = SequenceMatcher(None, q, text).ratio()
+                if len(q_words) > 1 and words:
+                    sorted_score = SequenceMatcher(None, q_sorted, " ".join(sorted(words))).ratio()
+                    if sorted_score > best:
+                        best = sorted_score
                 for w in words:
                     score = SequenceMatcher(None, q, w).ratio()
                     if score > best:
@@ -253,6 +294,20 @@ class TrackController:
 
             def relevance_key(dto: TrackMetadataDTO):
                 t = dto.title.strip().lower()
+                if len(q_words) > 1:
+                    t_words = re.findall(r"[a-zа-яіїєґ0-9']+", t)
+                    t_sorted = " ".join(sorted(t_words))
+                    if t_sorted == q_sorted:
+                        tier = 0
+                    elif all(r.search(t) for r in multi_word_res):
+                        tier = 1
+                    elif all(w in t for w in q_words):
+                        tier = 2
+                    else:
+                        tier = 3
+                    sim = SequenceMatcher(None, q_sorted, t_sorted).ratio()
+                    return (tier, -sim, len(t), t)
+
                 if t == q:
                     tier = 0
                 elif t.startswith(q):
